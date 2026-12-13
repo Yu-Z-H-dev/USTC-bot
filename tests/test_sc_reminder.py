@@ -1,8 +1,8 @@
-"""reminder 模块单测 — 二课开始前 N 分钟 / 结束时提醒 + 作品提交截止提醒。
+"""reminder 模块单测 — 签到/签退窗口关闭前 15 分钟提醒 + 作品提交截止提醒。
 
 覆盖：
-  - 开始提醒在「提前窗口」内触发一次、随后去重不重发；
-  - 结束提醒在结束约 3 分钟后触发一次；
+  - 签到窗口 [开始-15, 开始+45]，在最后 15 分钟（开始+30）触发一次；
+  - 签退窗口 [结束-15, 结束+45]，在最后 15 分钟（结束+30）触发一次；
   - 作品提交类（form=1）：截止前一天 12:00 提醒一次，且不发开始/结束提醒；
     错过提醒时刻（重启/卡顿）但截止未到要补发，已过截止不再提醒；
   - 去重状态持久化（新 ReminderState 实例读到已提醒记录）；
@@ -117,7 +117,8 @@ class ReminderSchedulerTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_start_and_end_fire_once_each(self):
-        now = MutableNow(START - timedelta(minutes=14, seconds=30))
+        # 签到窗口 18:15-19:15；窗口开始后第 15 分钟 = 18:30。
+        now = MutableNow(START - timedelta(minutes=30))
         bot = FakeBot()
         db_path = await _seed(self.tmp, [_mk_sc(
             "t-rm-1", "活动X", START.strftime("%Y-%m-%d %H:%M:%S"),
@@ -127,26 +128,30 @@ class ReminderSchedulerTest(unittest.IsolatedAsyncioTestCase):
         reminder.set_bot(bot)
 
         await scheduler.check_once()
-        # 14.5 分钟前 → 触发开始提醒
         self.assertEqual(len(bot.texts), 1)
-        self.assertIn("30 分钟后开始", bot.texts[0])
+        self.assertIn("签到窗口已开启 15 分钟", bot.texts[0])
         self.assertEqual(len(bot.cards), 1)
-        self.assertIn("即将开始", bot.cards[0]["header"]["title"]["content"])
+        self.assertIn("签到窗口已开启", bot.cards[0]["header"]["title"]["content"])
 
         # 同一 tick 再查：去重，不重发
         await scheduler.check_once()
         self.assertEqual(len(bot.texts), 1)
 
-        # 结束瞬间不提醒；结束后 3 分钟才提醒
-        now.set(END + timedelta(seconds=30))
+        # 19:00 是第 45 分钟检测点，不是首次提醒；这里不应再发卡片
+        now.set(START)
         await scheduler.check_once()
         self.assertEqual(len(bot.texts), 1)
 
-        now.set(END + timedelta(minutes=3, seconds=30))
+        # 签退窗口 20:45-21:45；首次提醒 = 21:00
+        now.set(END - timedelta(minutes=5))
+        await scheduler.check_once()
+        self.assertEqual(len(bot.texts), 1)
+
+        now.set(END + timedelta(seconds=30))
         await scheduler.check_once()
         self.assertEqual(len(bot.texts), 2)
-        self.assertIn("已结束约 3 分钟", bot.texts[1])
-        self.assertIn("二课已结束", bot.cards[1]["header"]["title"]["content"])
+        self.assertIn("签退窗口已开启 15 分钟", bot.texts[1])
+        self.assertIn("签退窗口已开启", bot.cards[1]["header"]["title"]["content"])
         self.assertIn("智", json.dumps(bot.cards[1], ensure_ascii=False))
 
         # 再查：去重
@@ -155,14 +160,14 @@ class ReminderSchedulerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_end_reminder_uses_fresh_time(self):
         """守望者拿到的新结束时间要覆盖快照里的旧值（含正文时间）。"""
-        now = MutableNow(datetime(2026, 9, 13, 20, 14, 30))
+        fresh_end = datetime(2026, 9, 13, 20, 11, 0)
+        now = MutableNow(fresh_end + timedelta(seconds=30))
         db_path = await _seed(self.tmp, [_mk_sc(
             "t-rm-fresh", "活动F", START.strftime("%Y-%m-%d %H:%M:%S"),
             END.strftime("%Y-%m-%d %H:%M:%S"),
         )])
         bot = FakeBot()
         reminder.set_bot(bot)
-        fresh_end = datetime(2026, 9, 13, 20, 11, 0)
         scheduler = ReminderScheduler(
             state_path=self.tmp / "fresh_state.json",
             latest_db_fn=lambda: db_path,
@@ -173,55 +178,12 @@ class ReminderSchedulerTest(unittest.IsolatedAsyncioTestCase):
         await scheduler.check_once()
 
         self.assertEqual(len(bot.texts), 1)
+        self.assertIn("签退窗口已开启 15 分钟", bot.texts[0])
         self.assertIn("20:11", bot.texts[0])       # 正文用实时时间
         self.assertNotIn("21:00", bot.texts[0])    # 不能再用快照旧值
 
-    async def test_end_reminder_skipped_when_watcher_just_spoke(self):
-        """守望者 15 分钟内已推过窗口关闭，reminder 不再补一条重复的"已结束"。"""
-        now = MutableNow(END + timedelta(minutes=3, seconds=30))
-        bot = FakeBot()
-        db_path = await _seed(self.tmp, [_mk_sc(
-            "t-rm-skip", "活动S", START.strftime("%Y-%m-%d %H:%M:%S"),
-            END.strftime("%Y-%m-%d %H:%M:%S"),
-        )])
-        reminder.set_bot(bot)
-        scheduler = ReminderScheduler(
-            state_path=self.tmp / "skip_state.json",
-            latest_db_fn=lambda: db_path,
-            now_fn=now,
-            fresh_time_fn=lambda _iid: (START, END),
-            recent_event_fn=lambda _iid: now(),
-        )
-
-        await scheduler.check_once()
-
-        self.assertEqual(bot.texts, [])
-
-
-    async def test_end_reminder_not_suppressed_by_pre_end_watch_event(self):
-        """结束前的窗口预警不能吞掉结束后 3 分钟的签退提醒。"""
-        now = MutableNow(END + timedelta(minutes=3, seconds=30))
-        bot = FakeBot()
-        db_path = await _seed(self.tmp, [_mk_sc(
-            "t-rm-pre", "活动P", START.strftime("%Y-%m-%d %H:%M:%S"),
-            END.strftime("%Y-%m-%d %H:%M:%S"),
-        )])
-        reminder.set_bot(bot)
-        scheduler = ReminderScheduler(
-            state_path=self.tmp / "pre_state.json",
-            latest_db_fn=lambda: db_path,
-            now_fn=now,
-            fresh_time_fn=lambda _iid: (START, END),
-            recent_event_fn=lambda _iid: END - timedelta(minutes=3),
-        )
-
-        await scheduler.check_once()
-
-        self.assertEqual(len(bot.texts), 1)
-        self.assertIn("已结束约 3 分钟", bot.texts[0])
-
     async def test_state_persists_across_scheduler_instances(self):
-        now = MutableNow(START - timedelta(minutes=10))
+        now = MutableNow(START - timedelta(minutes=30))
         db_path = await _seed(self.tmp, [_mk_sc("t-rm-2", "活动Y", START.strftime("%Y-%m-%d %H:%M:%S"), END.strftime("%Y-%m-%d %H:%M:%S"))])
         state_path = self.tmp / "reminder_state.json"
         bot = FakeBot()

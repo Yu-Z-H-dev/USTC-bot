@@ -13,7 +13,7 @@
 | 课程 | `/course_search`、`/course_fit`、`/course_vacancy` | 搜索、时间匹配、空位监控、选课与退课 |
 | 第二课堂 | `/sc_valid`、`/sc_info`、`/sc_stats` | 筛选、报名、日历同步、学时统计和参加提醒 |
 | 场馆 | `/sport_me`、`/sport_orders`、`/sport_stats` | 管理已有订单、好友及邀请，查看运动统计 |
-| 网络通 | `/net` | 查询与管理出校访问预约、巡检 |
+| 网络通 | `/net start`、`/net stop` | 开关出校访问续订巡检（周期、范围在配置里） |
 
 ## 安装与配置
 

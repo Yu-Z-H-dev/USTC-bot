@@ -2454,7 +2454,6 @@ async def _auto_start_watch():
             post_minutes=cfg.secondclass.watch_post_end_minutes,
             max_items=cfg.secondclass.watch_max_items,
             notify=cfg.secondclass.watch_notify,
-            deadline_minutes=cfg.secondclass.watch_deadline_minutes,
         )
         msg = _sign_watcher.start()
         logger.info("签退守望已自动启动（配置 watch.enabled=true）: %s", msg)
@@ -2477,7 +2476,6 @@ def _ensure_reminder():
             state_path=state_path,
             latest_db_fn=_get_latest_db,
             fresh_time_fn=sc_sign_watch.fresh_hold_time,
-            recent_event_fn=sc_sign_watch.last_event_at,
         )
     return _reminder_scheduler
 
@@ -2488,7 +2486,7 @@ async def _auto_start_reminder():
         await asyncio.sleep(5)  # 等 bot 就绪
         cfg = get_settings()
         scheduler = _ensure_reminder()
-        msg = scheduler.start(cfg.secondclass.reminders_start_advance_minutes)
+        msg = scheduler.start()
         logger.info("二课参加提醒已自动启动（配置 reminders.enabled=true）: %s", msg)
     except asyncio.CancelledError:
         raise

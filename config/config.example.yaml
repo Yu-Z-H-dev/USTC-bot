@@ -34,11 +34,13 @@ venue_booking:
   enabled: false    # 仅控制场馆后台任务，不影响手动命令
 
 net:
-  account_id: ""    # 网络通数字账户 ID，留空自动识别
-  auto_start: false # 巡检可能提交预约；已保存的启用策略也会恢复巡检
-  check_time: "00:05"
-  cycle_days: 2     # 1 为每天，2 为隔天
-  notify: true      # 任务执行后通知，不会启动任务
+  # 按周期把「预约中止」续订到当天；策略只在本段配置，改完重启生效。
+  # 上次订阅日期与最近一次结果记在 config/net/state.json（运行时记录，不是配置）。
+  auto_start: false # 随启动自动开启巡检；false 时需手动 /net start
+  check_time: "00:05" # 每日检查时刻（HH:MM，北京时间）
+  cycle_days: 2     # 订阅周期（天），1–60：1=每天，2=隔天
+  scope: "domestic" # 出校范围：domestic=国内，international=国际
+  notify: true      # 真正提交或失败时通知；空档日跳过不打扰
 
 secondclass:
   # 「想去」产生的补位队列可能自动报名，不受扫描或空位通知开关控制。
@@ -63,9 +65,10 @@ secondclass:
     reconcile_on_start: false
     reconcile_every_scans: 1
 
-  reminders:        # 已报名活动的开始前和结束后提醒
+  # 签到窗口：开始前 45 分钟 ~ 开始后 15 分钟；签退窗口：结束前 15 分钟 ~ 结束后 45 分钟。
+  # 每个窗口：开始后第 15 分钟发卡片；第 45 分钟检测，未完成提醒、已完成报告。
+  reminders:        # 窗口开始后第 15 分钟的首次提醒
     enabled: false
-    start_advance_minutes: 30
   watch:            # 只读监测临近活动的签到、签退窗口
     enabled: false
     interval_seconds: 60
@@ -73,7 +76,6 @@ secondclass:
     post_end_minutes: 60
     max_items: 5
     notify: true
-    deadline_minutes: 15  # 签退截止前提醒的提前量
   vacancy_monitor:  # 感兴趣活动的空位通知
     enabled: false
     interval_minutes: 5

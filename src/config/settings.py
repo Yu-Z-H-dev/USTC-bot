@@ -180,19 +180,47 @@ class VenueBookingConfig:
 
 
 class NetConfig:
-    """网络通出校访问模块配置。"""
+    """网络通出校访问模块配置（策略的唯一来源）。"""
+
+    SCOPES = ("domestic", "international")
 
     def __init__(self, data: dict):
-        # 网络通数字账户 ID；留空则从登录后页面自动识别
-        self.account_id: str = str(data.get("account_id", "") or "")
-        # 随 bot 启动自动开启每日巡检
-        self.auto_start: bool = data.get("auto_start", False)
-        # 每日巡检时刻（HH:MM，本地时区）
+        data = data or {}
+        # 网络通数字账户 ID 不再由用户配置：客户端登录后从页面自动识别。
+        # 随 bot 启动自动开启每日巡检；/net stop 只停本次运行
+        self.auto_start: bool = bool(data.get("auto_start", False))
+        # 每日巡检时刻（HH:MM，北京时间）
         self.check_time: str = str(data.get("check_time", "00:05") or "00:05")
-        # 订阅周期（天）：1=每天，2=订一天空一天，以此类推
-        self.cycle_days: int = max(1, int(data.get("cycle_days", 2) or 2))
-        # 实际提交或失败时推送飞书
-        self.notify: bool = data.get("notify", True)
+        self._validate_time(self.check_time)
+        # 订阅周期（天）：1=每天，2=订一天空一天，范围 1–60
+        raw_cycle = data.get("cycle_days", 2)
+        if raw_cycle is None or raw_cycle == "":
+            raw_cycle = 2
+        if isinstance(raw_cycle, bool) or (isinstance(raw_cycle, float)
+                                             and not raw_cycle.is_integer()):
+            raise ValueError("net.cycle_days 必须是整数天数（1–60）")
+        try:
+            self.cycle_days: int = int(raw_cycle)
+        except (TypeError, ValueError):
+            raise ValueError("net.cycle_days 必须是整数天数（1–60）") from None
+        if not 1 <= self.cycle_days <= 60:
+            raise ValueError("net.cycle_days 必须在 1–60 天之间")
+        # 出校范围：domestic=国内，international=国际
+        self.scope: str = str(data.get("scope", "domestic") or "domestic")
+        if self.scope not in self.SCOPES:
+            raise ValueError("net.scope 只能是 domestic（国内）或 international（国际）")
+        # 实际提交或失败时推送飞书；空档日跳过不打扰
+        self.notify: bool = bool(data.get("notify", True))
+
+    @staticmethod
+    def _validate_time(value: str) -> None:
+        parts = value.split(":")
+        try:
+            hour, minute = (int(part) for part in parts)
+        except ValueError:
+            raise ValueError("net.check_time 必须是 HH:MM 格式") from None
+        if len(parts) != 2 or not (0 <= hour < 24 and 0 <= minute < 60):
+            raise ValueError("net.check_time 必须是 00:00–23:59 之间的 HH:MM")
 
 
 class SecondClassConfig:
@@ -223,10 +251,9 @@ class SecondClassConfig:
         self.calendar_sync_delete_on_cancel: bool = cal.get("delete_on_cancel", True)  # 取消时删日程
         self.calendar_sync_reconcile_on_start: bool = cal.get("reconcile_on_start", True)  # 启动对账
         self.calendar_sync_reconcile_every_scans: int = int(cal.get("reconcile_every_scans", 1) or 1)  # 每 N 次扫描对账
-        # 参加提醒：已报名活动开始前 N 分钟 + 结束时推送卡片（通用功能，默认关）
+        # 参加提醒：签到/签退窗口关闭前 15 分钟推送卡片（通用功能，默认关）
         rem = data.get("reminders", {})
         self.reminders_enabled: bool = rem.get("enabled", False)
-        self.reminders_start_advance_minutes: int = int(rem.get("start_advance_minutes", 30) or 30)
         # 签退窗口守望：60 秒级盯临场项目，不依赖 15 分钟全量扫描。
         # 只影响「正在进行/1 小时内开始」的已报名项目，平时零请求。
         watch = data.get("watch", {})
@@ -242,8 +269,6 @@ class SecondClassConfig:
         )
         self.watch_max_items: int = max(1, int(watch.get("max_items", 5) or 5))
         self.watch_notify: bool = watch.get("notify", True)
-        # 截止前 N 分钟仍未签退时再提醒一次（0 关闭）
-        self.watch_deadline_minutes: int = max(0, int(watch.get("deadline_minutes", 15) or 15))
         # 偏好样本注入条数 + 沉淀触发阈值（合并为一个值）
         # 超过此条数的旧偏好记录会触发 AI 沉淀（归纳为 ai_user_profile 后删除）
         self.preference_sample_limit: int = int(data.get("preference_sample_limit", 30) or 30)

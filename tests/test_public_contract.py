@@ -56,9 +56,9 @@ def test_secondclass_settings():
         "scan_on_start", "scan_interval_minutes", "mode", "filter_overrides",
         "sign_on_start", "sign_time", "sign_notify", "stats_on_start", "stats_time", "stats_notify",
         "calendar_sync_enabled", "calendar_sync_delete_on_cancel", "calendar_sync_reconcile_on_start",
-        "calendar_sync_reconcile_every_scans", "reminders_enabled", "reminders_start_advance_minutes",
+        "calendar_sync_reconcile_every_scans", "reminders_enabled",
         "watch_enabled", "watch_interval_seconds", "watch_pre_start_minutes", "watch_post_end_minutes",
-        "watch_max_items", "watch_notify", "watch_deadline_minutes", "preference_sample_limit",
+        "watch_max_items", "watch_notify", "preference_sample_limit",
         "vacancy_monitor_enabled", "vacancy_monitor_interval_minutes",
     }
 

@@ -1,18 +1,25 @@
-"""网络通模块离线测试：缓冲判断、单次提交、回读失败不报成功。"""
+"""网络通模块离线测试：配置校验、策略判断、单次提交、回读失败不报成功。"""
 import asyncio
 import datetime as dt
+import json
+import stat
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+import modules.net as net
+from modules.net import _migrate_legacy_policy, _notice
 from modules.net.client import CAS_SERVICE, NetError, NetState, Session
-from modules.net.scheduler import next_run, parse_time
 from modules.net.policy import NetPolicy
+from modules.net.scheduler import next_run, parse_time
 from modules.net.service import NetService
+from src.config.settings import NetConfig
 
-BASE = "https://zczx.ustc.edu.cn"
-PATH = "/account/144065/out_school"
+ACCOUNT = "100001"  # 合成账户 ID，不对应真实用户
+PATH = f"/account/{ACCOUNT}/out_school"
 TOKEN = "csrf-token"
+DAY = dt.date(2026, 12, 2)
 
 
 def form(status="3", scope="2", date="20261202", token=TOKEN,
@@ -73,7 +80,7 @@ class Site:
 def session_for(site):
     client = httpx.AsyncClient(transport=httpx.MockTransport(site),
                                follow_redirects=False)
-    return Session(client, "144065")
+    return Session(client, ACCOUNT)
 
 
 class FakeAuth:
@@ -95,7 +102,7 @@ class FakeSession:
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *exc_info):
+    async def __aexit__(self, *args):
         return None
 
     async def read(self):
@@ -115,7 +122,10 @@ def opener_for(session):
 
 
 def state(status="3", scope="2", end=None):
-    return NetState(account_id="144065", status=status, scope=scope, end_date=end)
+    return NetState(account_id=ACCOUNT, status=status, scope=scope, end_date=end)
+
+
+# ── 页面读取与提交 ──────────────────────────
 
 
 def test_read_parses_production_form_shape():
@@ -211,7 +221,7 @@ def test_login_redirect_leaving_the_site_is_refused():
 
 def test_account_id_is_detected_from_the_landing_page():
     site = Site()
-    site_login = lambda request: response('<a href="/account/144065/out_school">出校</a>')
+    site_login = lambda request: response(f'<a href="/account/{ACCOUNT}/out_school">出校</a>')
     transport = httpx.MockTransport(
         lambda request: httpx.Response(302, headers={"Location": "/"})
         if "caslogin" in str(request.url) else site_login(request)
@@ -221,90 +231,305 @@ def test_account_id_is_detected_from_the_landing_page():
         async with await Session.open(FakeAuth(), None, transport=transport) as session:
             return session.account_id
 
-    assert asyncio.run(run()) == "144065"
+    assert asyncio.run(run()) == ACCOUNT
 
 
-DAY = dt.date(2026, 12, 2)
+# ── 配置与策略 ──────────────────────────
+
+
+def test_net_config_defaults_match_reference_policy():
+    cfg = NetConfig({})
+    assert (cfg.auto_start, cfg.check_time, cfg.cycle_days) == (False, "00:05", 2)
+    assert (cfg.scope, cfg.notify) == ("domestic", True)
+    policy = NetPolicy.from_config(cfg)
+    assert policy.describe().startswith("每 2 天订阅一次")
+    assert policy.scope_value == "2"
+
+
+@pytest.mark.parametrize("data", [
+    {"cycle_days": 0}, {"cycle_days": 61}, {"cycle_days": "abc"},
+    {"cycle_days": True}, {"cycle_days": 2.5},
+    {"scope": "global"},
+    {"check_time": "25:00"}, {"check_time": "bad"}, {"check_time": "1:2:3"},
+])
+def test_net_config_rejects_invalid_values(data):
+    with pytest.raises(ValueError):
+        NetConfig(data)
+
+
+def test_net_config_accepts_international_scope():
+    policy = NetPolicy.from_config(NetConfig({"scope": "international",
+                                              "cycle_days": 1,
+                                              "check_time": "07:30"}))
+    assert policy.scope_value == "3"
+    assert "国际" in policy.describe() and "07:30" in policy.describe()
 
 
 def test_policy_due_and_next_due():
-    policy = NetPolicy(cycle_days=2, last_subscribed_on=dt.date(2026, 12, 2))
-    assert policy.is_due(dt.date(2026, 12, 3)) is False
-    assert policy.is_due(dt.date(2026, 12, 4)) is True
-    assert policy.next_due(dt.date(2026, 12, 3)) == dt.date(2026, 12, 4)
+    policy = NetPolicy(cycle_days=2)
+    last = dt.date(2026, 12, 2)
+    assert policy.is_due(dt.date(2026, 12, 3), last) is False
+    assert policy.is_due(dt.date(2026, 12, 4), last) is True
+    assert policy.next_due(dt.date(2026, 12, 3), last) == dt.date(2026, 12, 4)
     # 漏跑一天要补上：过期时下次就是今天
-    assert policy.next_due(dt.date(2026, 12, 6)) == dt.date(2026, 12, 6)
+    assert policy.next_due(dt.date(2026, 12, 6), last) == dt.date(2026, 12, 6)
 
 
-def test_policy_round_trips_through_json(tmp_path):
-    path = tmp_path / "policy.json"
-    policy = NetPolicy(cycle_days=3, path=path, last_subscribed_on=DAY)
-    policy.save()
-    loaded = NetPolicy.load(path)
-    assert loaded.cycle_days == 3
-    assert loaded.last_subscribed_on == DAY
-    assert "每 3 天订阅一次" in loaded.describe()
-    assert "国内" in loaded.describe() and "预约中止" in loaded.describe()
+def test_policy_without_history_is_due_immediately():
+    policy = NetPolicy(cycle_days=2)
+    assert policy.is_due(DAY, None) is True
+    assert policy.next_due(DAY, None) == DAY
+
+
+def test_unknown_policy_values_fall_back_to_defaults():
+    policy = NetPolicy(cycle_days=0, scope="x", account_status="9")
+    assert (policy.cycle_days, policy.scope, policy.account_status) == (1, "domestic", "3")
+
+
+# ── 巡检行为 ──────────────────────────
+
+
+def seed(tmp_path, last):
+    path = tmp_path / "net" / "state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"last_subscribed_on": last.isoformat()}), encoding="utf-8")
+    return path
+
+
+def make_service(tmp_path, session, policy=None, day=DAY):
+    return NetService(None, policy=policy or NetPolicy(cycle_days=2),
+                      state_file=tmp_path / "net" / "state.json",
+                      opener=opener_for(session), clock=lambda: day)
 
 
 def test_service_skips_on_off_day(tmp_path):
-    policy = NetPolicy(cycle_days=2, last_subscribed_on=dt.date(2026, 12, 1))
+    seed(tmp_path, dt.date(2026, 12, 1))
     session = FakeSession(state(end=dt.date(2026, 12, 1)))
-    service = NetService(None, policy=policy, state_file=tmp_path / "state.json",
-                         opener=opener_for(session), clock=lambda: DAY)
-    record = asyncio.run(service.run(force=False))
-    assert record["action"] == "skipped"
+    record = asyncio.run(make_service(tmp_path, session).run())
+    assert record["action"] == "skipped" and record["reason"] == "off_day"
     assert "策略未到期" in record["message"]
     assert session.applied == []
 
 
 def test_service_subscribes_on_due_day_and_marks(tmp_path):
-    policy = NetPolicy(cycle_days=2, last_subscribed_on=dt.date(2026, 11, 30))
-    session = FakeSession(state(end=dt.date(2026, 11, 30)),
-                          applied=state(end=DAY))
-    service = NetService(None, policy=policy, state_file=tmp_path / "state.json",
-                         opener=opener_for(session), clock=lambda: DAY)
-    record = asyncio.run(service.run(force=False))
-    assert record["action"] == "subscribed"
-    assert policy.last_subscribed_on == DAY
+    seed(tmp_path, dt.date(2026, 11, 30))
+    session = FakeSession(state(end=dt.date(2026, 11, 30)), applied=state(end=DAY))
+    service = make_service(tmp_path, session)
+    record = asyncio.run(service.run())
+    assert record["action"] == "subscribed" and record["reason"] == "renewed"
     assert session.applied and session.applied[0][1:] == ("2", "3")
+    assert service.last_subscribed_on() == DAY
+
+
+def test_service_uses_configured_scope(tmp_path):
+    seed(tmp_path, dt.date(2026, 11, 30))
+    session = FakeSession(state(end=dt.date(2026, 11, 30)),
+                          applied=state(scope="3", end=DAY))
+    service = make_service(tmp_path, session,
+                           policy=NetPolicy(cycle_days=2, scope="international"))
+    record = asyncio.run(service.run())
+    assert record["action"] == "subscribed"
+    assert session.applied[0][1:] == ("3", "3")
 
 
 def test_other_status_is_never_changed_automatically(tmp_path):
     for status in ("1", "2"):
-        policy = NetPolicy(cycle_days=2, last_subscribed_on=dt.date(2026, 1, 1))
+        seed(tmp_path, dt.date(2026, 1, 1))
         session = FakeSession(state(status=status, end=dt.date(2026, 1, 1)))
-        service = NetService(None, policy=policy, state_file=tmp_path / "state.json",
-                             opener=opener_for(session), clock=lambda: DAY)
-        record = asyncio.run(service.run(force=False))
-        assert record["action"] == "skipped"
+        record = asyncio.run(make_service(tmp_path, session).run())
+        assert record["action"] == "skipped" and record["reason"] == "other_status"
         assert "不是预约中止" in record["message"]
         assert session.applied == []
 
 
-def test_force_subscribes_for_today(tmp_path):
-    policy = NetPolicy(cycle_days=2, last_subscribed_on=DAY)
-    session = FakeSession(state(end=dt.date(2026, 11, 30)),
-                          applied=state(end=DAY))
-    service = NetService(None, policy=policy, state_file=tmp_path / "state.json",
-                         opener=opener_for(session), clock=lambda: DAY)
-    record = asyncio.run(service.run(force=True))
-    assert record["action"] == "subscribed"
-    assert session.applied and session.applied[0][1:] == ("2", "3")
+def test_already_covered_submits_nothing_but_marks_due_day(tmp_path):
+    seed(tmp_path, dt.date(2026, 11, 30))
+    session = FakeSession(state(end=DAY))
+    service = make_service(tmp_path, session)
+    record = asyncio.run(service.run())
+    assert record["action"] == "already" and record["reason"] == "covered"
+    assert session.applied == []
+    assert service.last_subscribed_on() == DAY
+
+
+def test_already_covered_on_off_day_keeps_history(tmp_path):
+    seed(tmp_path, dt.date(2026, 12, 1))
+    session = FakeSession(state(end=DAY))
+    service = make_service(tmp_path, session)
+    record = asyncio.run(service.run())
+    assert record["action"] == "already"
+    assert service.last_subscribed_on() == dt.date(2026, 12, 1)
 
 
 def test_service_records_failure_without_retry(tmp_path):
-    policy = NetPolicy(cycle_days=2)
     session = FakeSession(state(end=dt.date(2026, 11, 30)),
                           error=NetError("提交后回读与目标不一致"))
-    service = NetService(None, policy=policy, state_file=tmp_path / "state.json",
-                         opener=opener_for(session), clock=lambda: DAY)
-    record = asyncio.run(service.run(force=True))
-    assert record["action"] == "failed"
+    service = make_service(tmp_path, session)
+    record = asyncio.run(service.run())
+    assert record["action"] == "failed" and record["reason"] == "error"
     assert record["consecutive_failures"] == 1
     assert service.load_last()["action"] == "failed"
-    # 失败不推进策略，明天仍会到期重试
-    assert policy.last_subscribed_on is None
+    # 失败不推进上次订阅日期，明天仍会到期重试
+    assert service.last_subscribed_on() is None
+    assert asyncio.run(service.run())["consecutive_failures"] == 2
+
+
+def test_state_file_is_private(tmp_path):
+    service = make_service(tmp_path, FakeSession(state(end=DAY)))
+    asyncio.run(service.run())
+    path = tmp_path / "net" / "state.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_history_survives_a_new_service_instance(tmp_path):
+    seed(tmp_path, dt.date(2026, 11, 30))
+    first = make_service(tmp_path, FakeSession(state(end=dt.date(2026, 11, 30)),
+                                              applied=state(end=DAY)))
+    asyncio.run(first.run())
+    second = make_service(tmp_path, FakeSession(state(end=DAY)))
+    record = asyncio.run(second.run())
+    assert record["action"] == "already" and second.last_subscribed_on() == DAY
+
+
+# ── 提醒文案 ──────────────────────────
+
+
+def test_notice_is_silent_when_nothing_changed():
+    assert _notice({"action": "skipped", "reason": "off_day", "message": "策略未到期"}, {}) == ""
+    assert _notice({"action": "already", "reason": "covered", "message": "未提交"}, {}) == ""
+
+
+def test_notice_reports_subscription_and_failure_count():
+    assert _notice({"action": "subscribed", "message": "已预约到 2026-12-02"}, {}).startswith("✅")
+    text = _notice({"action": "failed", "message": "回读不一致", "consecutive_failures": 3}, {})
+    assert "连续第 3 次" in text and "回读不一致" in text
+
+
+def test_notice_for_other_status_is_not_repeated():
+    record = {"action": "skipped", "reason": "other_status",
+              "message": "当前是「一直开通」，不是预约中止，不自动改动"}
+    assert "未改动" in _notice(record, {})
+    assert _notice(record, record) == ""
+
+
+# ── 命令入口 ──────────────────────────
+
+
+def test_handler_exposes_only_start_and_stop():
+    handler = net.NetHandler()
+    usage = handler.get_usage()
+    assert "/net start" in usage and "/net stop" in usage
+    for removed in ("policy", "once", "status"):
+        assert removed not in usage
+    assert asyncio.run(handler.handle([])) == usage
+    reply = asyncio.run(handler.handle(["policy", "2"]))
+    assert "未知子命令" in reply and "/net start|stop" in reply
+
+
+class _FakeService:
+    def __init__(self, record):
+        self.policy = NetPolicy(cycle_days=2)
+        self._record = record
+
+    async def run(self):
+        return self._record
+
+    def last_subscribed_on(self):
+        return dt.date(2026, 12, 1)
+
+
+class _FakeRunner:
+    def __init__(self, run, hhmm):
+        self.time_str = hhmm
+        self.next_at = None
+        self._running = False
+
+    @property
+    def running(self):
+        return self._running
+
+    def start(self):
+        self._running = True
+        self.next_at = dt.datetime(2026, 12, 3, 0, 5)
+
+    def stop(self):
+        if not self._running:
+            return False
+        self._running = False
+        return True
+
+
+def test_start_reports_immediate_check_and_stop_is_per_run(monkeypatch):
+    record = {"action": "subscribed", "message": "已预约到 2026-12-02（国内、预约中止）"}
+    monkeypatch.setattr(net, "DailyRunner", _FakeRunner)
+    monkeypatch.setattr(net, "_service_instance", lambda: _FakeService(record))
+    monkeypatch.setattr(net, "get_settings",
+                        lambda: SimpleNamespace(net=NetConfig({"auto_start": False})))
+    monkeypatch.setattr(net, "today", lambda: DAY)
+    monkeypatch.setattr(net, "_runner", None)
+
+    text = asyncio.run(net._start_text())
+    assert "已开启每日巡检" in text and "每天 00:05" in text
+    assert record["message"] in text
+    assert "下次订阅：2026-12-03" in text
+    assert "net.auto_start" in text
+
+    stopped = net._stop_text()
+    assert "已停止" in stopped and "重启后不会自动开启" in stopped
+    assert net._runner is None
+    assert "本来就没有在运行" in net._stop_text()
+
+
+# ── 旧策略文件迁移 ──────────────────────────
+
+
+def test_legacy_policy_moves_last_subscribed_on(tmp_path):
+    state = tmp_path / "net" / "state.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"action": "skipped", "message": "旧记录"}), encoding="utf-8")
+    legacy = tmp_path / "net" / "policy.json"
+    legacy.write_text(json.dumps({"cycle_days": 2, "enabled": False,
+                                  "last_subscribed_on": "2026-12-12"}), encoding="utf-8")
+    _migrate_legacy_policy(state)
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert data["last_subscribed_on"] == "2026-12-12"
+    assert data["action"] == "skipped"  # 原有记录保留
+    assert legacy.exists()  # 原文件不删除
+    assert stat.S_IMODE(state.stat().st_mode) == 0o600
+
+
+def test_legacy_policy_does_not_overwrite_state(tmp_path):
+    state = tmp_path / "net" / "state.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"last_subscribed_on": "2026-12-01"}), encoding="utf-8")
+    (tmp_path / "net" / "policy.json").write_text(
+        json.dumps({"last_subscribed_on": "2026-12-12"}), encoding="utf-8")
+    _migrate_legacy_policy(state)
+    assert json.loads(state.read_text(encoding="utf-8"))["last_subscribed_on"] == "2026-12-01"
+
+
+def test_broken_legacy_policy_is_ignored(tmp_path):
+    state = tmp_path / "net" / "state.json"
+    state.parent.mkdir()
+    (tmp_path / "net" / "policy.json").write_text("{not json", encoding="utf-8")
+    _migrate_legacy_policy(state)
+    assert not state.exists()
+
+
+def test_legacy_enabled_policy_warns_about_auto_start(tmp_path, monkeypatch, caplog):
+    state = tmp_path / "net" / "state.json"
+    state.parent.mkdir()
+    (tmp_path / "net" / "policy.json").write_text(
+        json.dumps({"enabled": True, "last_subscribed_on": "2026-12-12"}), encoding="utf-8")
+    monkeypatch.setattr(net, "get_settings",
+                        lambda: SimpleNamespace(net=NetConfig({"auto_start": False})))
+    with caplog.at_level("WARNING"):
+        _migrate_legacy_policy(state)
+    assert any("auto_start" in r.getMessage() for r in caplog.records)
+
+
+# ── 调度 ──────────────────────────
 
 
 def test_check_time_falls_back_to_midnight_five():

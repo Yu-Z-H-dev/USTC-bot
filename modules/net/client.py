@@ -180,7 +180,7 @@ class Session:
         account = (account_id or "").strip() or _detect_account_id(landing)
         if not account or not account.isdigit():
             await client.aclose()
-            raise NetError("未找到网络通账户 ID，请在 config.yaml 的 net.account_id 填写")
+            raise NetError("未找到网络通账户 ID，请确认该账号已开通出校访问")
         return cls(client, account)
 
     async def __aenter__(self) -> "Session":
@@ -219,7 +219,7 @@ class Session:
             response = await self._client.post(self.page_url, data=payload,
                                                headers={"Referer": self.page_url})
         except httpx.HTTPError as exc:
-            raise NetError("提交结果未知（网络错误）；请稍后用 /net status 核对，不要重复提交") from exc
+            raise NetError("提交结果未知（网络错误）；请到网络通页面核对，不要重复提交") from exc
 
         location = response.headers.get("location", "").strip()
         target = urljoin(self.page_url, location) if location else ""
@@ -227,19 +227,19 @@ class Session:
             # 站点常见的落地页是首页或 /accounts，只要还在校内就不算异常；
             # 真正的成功与否由下面的回读判定。
             if _login_url(target):
-                raise NetError("提交时登录态已失效；请重新 /net once，不要重复提交")
+                raise NetError("提交时登录态已失效；请检查账号后重新 /net start，不要重复提交")
             if not _same_site(target):
-                raise NetError("提交后跳转到校外地址，结果未知；请用 /net status 核对")
+                raise NetError("提交后跳转到校外地址，结果未知；请到网络通页面核对")
         elif response.status_code != 200:
             raise NetError(
                 f"提交响应异常（HTTP {response.status_code}）；"
-                "请用 /net status 核对，不要重复提交")
+                "请到网络通页面核对，不要重复提交")
 
         try:
             _, state = await self.read()
         except NetError as exc:
-            raise NetError("提交后无法确认结果；请用 /net status 核对，不要重复提交") from exc
+            raise NetError("提交后无法确认结果；请到网络通页面核对，不要重复提交") from exc
         if (state.status != status or state.scope != scope
                 or (status == "3" and state.end_date != end_date)):
-            raise NetError("提交后回读与目标不一致；请用 /net status 核对，不要重复提交")
+            raise NetError("提交后回读与目标不一致；请到网络通页面核对，不要重复提交")
         return state
