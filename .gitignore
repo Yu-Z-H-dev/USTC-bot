@@ -1,0 +1,37 @@
+# Environments and build artifacts
+.venv/
+venv/
+.uv-cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage*
+htmlcov/
+build/
+dist/
+*.egg-info/
+.ruff_cache/
+
+# Only the template and reviewed prompts are tracked.
+/config/*
+!/config/config.example.yaml
+!/config/prompts/
+/config/prompts/*
+!/config/prompts/system_prompt.md
+!/config/prompts/user_prompt.md
+!/config/prompts/consolidate_prompt.md
+.env*
+*.pem
+*.key
+*.log
+*.db*
+*.sqlite*
+*.bak*
+*.pid
+.local_state_bak/
+logs/
+data/
+.dsh/
+.idea/
+.vscode/
+.DS_Store
