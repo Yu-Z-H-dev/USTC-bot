@@ -710,11 +710,18 @@ async def _reconcile_calendar_on_start() -> None:
 
 
 def _ai_status_text() -> str:
-    """供 /health 读取当前 AI 筛选状态；未初始化时明确说未启用。"""
+    """供 /health 读取当前 AI 筛选状态；首次调用时按需初始化。"""
     pm = _preference_manager
     ai = getattr(pm, "_ai_instance", None) if pm is not None else None
     if ai is None:
-        return "未启用（尚未初始化）"
+        try:
+            _ensure_pipeline()
+        except Exception as e:  # noqa: BLE001 — /health 不能因 AI 初始化失败而整体报错
+            return f"初始化失败：{e}"
+        pm = _preference_manager
+        ai = getattr(pm, "_ai_instance", None) if pm is not None else None
+    if ai is None:
+        return "未启用"
     return ai.status_text()
 
 
