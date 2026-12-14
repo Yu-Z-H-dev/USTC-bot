@@ -203,12 +203,25 @@ class OverlayFilter:
 
 
 class TimeFilter:
-    """根据用户配置的没空时间段过滤活动。"""
+    """根据没空时间段过滤活动。
 
-    def __init__(self, busy_schedule: dict[int, list[tuple[str, str]]] | None = None):
+    busy_schedule 是手工兜底表；schedule 是可选的日期数据源（开发版课表）。
+    schedule(day) 返回 list[(start_time, end_time)] 表示明确课表，
+    返回 None 表示不知道、回退手工表；返回 [] 表示明确没课。
+    """
+
+    def __init__(
+        self,
+        busy_schedule: dict[int, list[tuple[str, str]]] | None = None,
+        *,
+        schedule=None,
+        buffer_minutes: int = 0,
+    ):
         """:param busy_schedule: {weekday: [("08:00", "10:00"), ...]}"""
         self.busy_schedule = busy_schedule or {}
-        self._enabled = bool(busy_schedule)
+        self._schedule = schedule
+        self._buffer = timedelta(minutes=max(0, int(buffer_minutes)))
+        self._enabled = bool(busy_schedule) or schedule is not None
 
     @property
     def enabled(self) -> bool:
@@ -264,6 +277,20 @@ class TimeFilter:
         weekday = ht.start.weekday()
 
         busy = self.busy_schedule.get(weekday, [])
+        if self._schedule is not None:
+            try:
+                ranges = self._schedule(ht.start.date())
+            except Exception:  # noqa: BLE001 — 课表异常时回退手工表
+                ranges = None
+            if ranges is not None:
+                busy = []
+                for start_t, end_t in ranges:
+                    start_dt = datetime.combine(ht.start.date(), start_t) - self._buffer
+                    end_dt = datetime.combine(ht.start.date(), end_t) + self._buffer
+                    busy.append((
+                        start_dt.strftime("%H:%M"),
+                        end_dt.strftime("%H:%M"),
+                    ))
         if not busy:
             return None
 

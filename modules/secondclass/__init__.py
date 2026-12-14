@@ -752,8 +752,25 @@ def _ensure_pipeline() -> ActivityFilterPipeline:
 
         sc_cfg = config.get("secondclass", {})
 
-        busy_schedule = load_time_filter_config(sc_cfg.get("time_filter"))
-        time_filter = TimeFilter(busy_schedule) if busy_schedule else None
+        tf_cfg = sc_cfg.get("time_filter") or {}
+        busy_schedule = load_time_filter_config(tf_cfg)
+        schedule = None
+        timetable_cfg = tf_cfg.get("timetable") or {}
+        if tf_cfg.get("enabled") and timetable_cfg.get("enabled"):
+            try:
+                from .timetable import TimetableSchedule
+                schedule = TimetableSchedule(project_root)
+            except ImportError:
+                logger.warning("课表时间筛选不可用：当前版本未包含 timetable 模块")
+        time_filter = (
+            TimeFilter(
+                busy_schedule,
+                schedule=schedule,
+                buffer_minutes=int(timetable_cfg.get("buffer_minutes", 0) or 0),
+            )
+            if (busy_schedule or schedule is not None)
+            else None
+        )
 
         # 构建并注入 AI 筛选器
         ai_filter = build_ai_filter(sc_cfg)
