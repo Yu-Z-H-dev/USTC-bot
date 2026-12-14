@@ -1693,6 +1693,8 @@ class ScValidHandler(CommandHandler):
                 apply_time=False,
                 use_ai_cache=not re_filter,
                 force_ai_review=re_filter,
+                # 默认 /sc_valid 只显示 want；/sc_valid all 走上面的全量视图。
+                ai_push_only=True,
             )
 
         result = await pipeline.apply(activities, ctx, progress_cb=_ai_progress)
@@ -1715,6 +1717,18 @@ class ScValidHandler(CommandHandler):
             except Exception as e:
                 logger.error(f"读取重叠标记失败: {e}", exc_info=True)
 
+        # all 视图不跑 AI 筛选，但把已有缓存分数带出来，方便对照。
+        ai_reasons = result.ai_keep_reasons if result.ai_keep_reasons else {}
+        if full_view and result.kept:
+            try:
+                records = await pm.attitude_store.get_many([a.id for a in result.kept])
+                for activity in result.kept:
+                    record = records.get(activity.id)
+                    if record is not None and record.ai_reason:
+                        ai_reasons[activity.id] = record.ai_reason
+            except Exception as e:  # noqa: BLE001 — 查看视图不能因缓存读取失败而整体报错
+                logger.warning(f"读取 AI 缓存失败: {e}")
+
         await _save_displayed(result.kept, result.non_empty_filtered(), "valid")
 
         if not result.kept and not result.filtered:
@@ -1726,7 +1740,7 @@ class ScValidHandler(CommandHandler):
         if result.kept:
             await _send_activity_cards(
                 result.kept, f"可报名活动（{len(result.kept)} 个）",
-                ai_reasons=result.ai_keep_reasons if result.ai_keep_reasons else None,
+                ai_reasons=ai_reasons if ai_reasons else None,
                 overlap_reasons=overlap_reasons if overlap_reasons else None,
                 # 默认视图与 all 视图统一走分类输出（提交作品 / 按天 / 待定 / 系列）
                 group_by_day=True,
@@ -1736,8 +1750,8 @@ class ScValidHandler(CommandHandler):
 
     def get_usage(self) -> str:
         return (
-            "/sc_valid                    - 从最新快照查询可报名活动（经过筛选）\n"
-            "/sc_valid all                - 显示全部（normal 下连已报名也列出；\n"
+            "/sc_valid                    - 只显示 AI 判为 want 的可报名活动\n"
+            "/sc_valid all                - 显示全部（含 maybe/skip，normal 下连已报名也列出；\n"
             "                               overlap 模式下与 /sc_valid 完全一致）\n"
             "/sc_valid deep               - 深度更新活动详情后显示\n"
             "/sc_valid rescan             - 先扫描更新数据库再显示\n"
@@ -1745,7 +1759,7 @@ class ScValidHandler(CommandHandler):
         )
 
     def get_usage_simple(self) -> str:
-        return "/sc_valid [all|deep|rescan|refresh]  - 查看可报名活动"
+        return "/sc_valid [all|deep|rescan|refresh]  - 查看 AI want；all 查看全部"
 
 class ScSearchHandler(CommandHandler):
     """搜索活动。"""
