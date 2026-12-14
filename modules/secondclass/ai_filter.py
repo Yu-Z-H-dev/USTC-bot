@@ -242,6 +242,7 @@ class AIFilter:
                 "system_prompt": self.system_prompt,
                 "user_prompt": self.user_prompt,
                 "user_info": user_info,
+                "temperature": self.temperature,
                 "want_threshold": self.want_threshold,
                 "maybe_threshold": self.maybe_threshold,
             },
