@@ -41,7 +41,7 @@ net:
   notify: true      # 真正提交或失败时通知；空档日跳过不打扰
 
 secondclass:
-  # 「想去」产生的补位队列可能自动报名，不受扫描或空位通知开关控制。
+  # 只有用户明确同意等空位才进入补位队列并自动报名，不受扫描或空位通知开关控制。
   scan_on_start: false
   scan_interval_minutes: 15
   mode: normal      # normal 常规筛选；overlap 仅去重已报名，重叠活动标记但不剔除

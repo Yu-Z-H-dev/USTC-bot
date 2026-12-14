@@ -920,7 +920,7 @@ def _build_enroll_service(*, with_refresh: bool = False) -> EnrollmentService:
 async def _attempt_enroll(activity: SecondClass, *, confirm_schedule: bool = False):
     """跑一次报名尝试；需要监控时写入补位队列。
 
-    所有报名入口（想去 / 去报名 / 课表冲突确认卡片 / 补位轮询）都走这里，
+    所有报名入口（去报名 / 课表冲突确认卡片 / 补位轮询）都走这里，
     保证规格 §5 的检查顺序只有一份实现。
     """
     service = _build_enroll_service()
@@ -993,7 +993,7 @@ async def _handle_enroll_outcome(
 ) -> dict:
     """报名结果 → 正文消息 + toast。
 
-    想去 / 去报名 / 课表冲突确认三处共用，避免同一个结论出现三套文案。
+    去报名 / 课表冲突确认共用，避免同一个结论出现三套文案。
     """
     if outcome.ok:
         try:
@@ -2228,8 +2228,8 @@ async def _revive_attitudes(pm, ids: list[str]) -> int:
     """把有效值为「别推了」的活动改成「再看看」，返回改动个数。
 
     只动 skip 的：已经是想去/再看看的不碰 —— 用户的既有选择不该被命令覆盖。
-    选「再看看」而不是「想去」，是因为恢复的语义是"让它重新可见"，不该
-    顺带承诺想去（想去会立刻触发报名尝试，并占用冲突时段）。
+    选「再看看」而不是「想去」，是因为恢复的语义只是"让它重新可见"，
+    不该顺带把态度升级为「想去」。
     """
     changed = 0
     for activity_id in ids:
