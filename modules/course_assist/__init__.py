@@ -7,6 +7,12 @@
   /course_report status         → 查看状态
   /course_report once [学号 密码] → 立即生成一次报告（可选指定账号账密登录）
 
+  /course_list                    → 查看选课结束后的最终课表（本周）
+  /course_list all                → 本学期全部课表
+  /course_list next               → 下一周
+  /course_list <周次>             → 指定周次
+  /course_list <学号>             → 开发版：查看指定账号课表
+
   /course_vacancy add CODE,...  → 添加空位监控课程
   /course_vacancy remove CODE   → 移除
   /course_vacancy list          → 查看监控列表
@@ -21,6 +27,7 @@
 import asyncio
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from src.config.settings import get_settings
@@ -30,6 +37,7 @@ from src.router import CommandHandler, RouteRegistry
 from src.sessions import FeatureNotAvailable, SessionAuthError
 from src.utils.logger import get_logger
 
+from .course_list import CourseListHandler
 from .card_builder import (
     build_lottery_confirm_card,
     build_lottery_result_card,
@@ -1163,6 +1171,11 @@ def register(ctx: AppContext) -> None:
 
     registry = ctx.registry
     registry.register("course_report", CourseReportHandler(), module_name="选课辅助")
+    registry.register(
+        "course_list",
+        CourseListHandler(lambda: _auth, Path(__file__).resolve().parents[2]),
+        module_name="选课辅助",
+    )
     registry.register("course_vacancy", CourseVacancyHandler(), module_name="选课辅助")
     registry.register("course_lottery", CourseLotteryHandler(), module_name="选课辅助")
     registry.register("course_enroll", CourseEnrollHandler(), module_name="选课辅助")

@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 基础 | `/ping`、`/health`、`/help all` | 测试连接、检查后台任务、查看完整用法 |
 | 成绩 | `/get_grade`、`/grade_monitor` | 查询成绩、新成绩提醒 |
-| 课程 | `/course_search`、`/course_fit`、`/course_vacancy` | 搜索、时间匹配、空位监控、选课与退课 |
+| 课程 | `/course_list`、`/course_search`、`/course_fit`、`/course_vacancy` | 查看最终课表、搜索、时间匹配、空位监控、选课与退课 |
 | 第二课堂 | `/sc_valid`、`/sc_info`、`/sc_stats` | 筛选、报名、日历同步、学时统计和参加提醒 |
 | 场馆 | `/sport_me`、`/sport_orders`、`/sport_stats` | 管理已有订单、好友及邀请，查看运动统计 |
 | 网络通 | `/net start`、`/net stop` | 开关出校访问续订巡检（周期、范围在配置里） |
