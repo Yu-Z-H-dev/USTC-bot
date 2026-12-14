@@ -54,7 +54,7 @@ from .filters import ActivityFilterPipeline, FilterContext, TimeFilter
 from .attitude import MAYBE, SKIP, WANT, VERDICT_LABELS
 from .conflict import find_conflict, load_occupancy_async
 from .enroll_queue import EnrollQueueStore
-from .enroll_service import EnrollStatus, EnrollmentService
+from .enroll_service import EnrollStatus, EnrollmentService, is_full
 from .enroll_watcher import EnrollWatcher
 from .models import FilteredActivity
 from .policy import OVERLAP, current_policy
@@ -62,7 +62,7 @@ from .preferences import UserPreferenceManager, load_time_filter_config
 from . import my_hours as sc_my_hours
 from .scanner import ScanCoordinator, SecondClassScanner
 from .vacancy_monitor import VacancyMonitor
-from .view import format_change_value
+from .view import format_change_value, get_apply_progress
 from . import sign as sc_sign
 from . import stats as sc_stats
 from . import reminder as sc_reminder
@@ -882,21 +882,14 @@ async def _fetch_activity(activity_id: str) -> SecondClass | None:
 
 
 async def _find_conflict_for(activity: SecondClass):
-    """与占位集合比较：已报名 ∪ **用户亲手**标的想去未报上（规格 §6.2）。
+    """与占位集合比较：只认**真实已报名**的活动。
 
-    只用 `user_set_ids` 而不是 `ids_with_effective`：AI 判的 `want` 只决定
-    「推不推」，不该有否决权。曾用有效值，结果是 AI 觉得不错的活动会把
-    用户亲手想去、但同样没报上的活动挡回去 —— 两个都没报名却互相锁死。
+    “想去”只是兴趣态度，不绑定报名，也不占位；否则会把其他本可报名的活动挡回去。
     """
     latest = _get_latest_db()
     if latest is None:
         return None
-    pm = _ensure_preferences()
-    try:
-        wait_ids = await pm.attitude_store.user_set_ids(WANT)
-    except Exception:
-        wait_ids = []
-    occupied = await load_occupancy_async(latest, wait_ids)
+    occupied = await load_occupancy_async(latest)
     return find_conflict(activity, occupied)
 
 
@@ -1062,7 +1055,11 @@ async def _sync_legacy_ignore(activity_id: str, verdict: str) -> None:
 async def _card_set_attitude(
     activity_id: str, activity_name: str, verdict: str, operator_open_id: str = ""
 ) -> dict:
-    """卡片三档按钮：写态度；「想去」顺带立刻尝试报名。"""
+    """卡片三档按钮：只写态度，不自动报名。
+
+    「想去」只影响态度与推荐；真实报名由「去报名」按钮单独触发。
+    若点「想去」时活动已满，则发一张选择卡，让用户决定是否等空位自动报名。
+    """
     pm = _ensure_preferences()
     await pm.initialize()
     await pm.attitude_store.set_user(activity_id, verdict)
@@ -1077,8 +1074,58 @@ async def _card_set_attitude(
     if activity is None:
         return {"toast": {"type": "error", "content": "获取活动信息失败，请稍后重试"}}
 
-    outcome = await _attempt_enroll(activity)
-    return await _handle_enroll_outcome(activity, outcome, operator_open_id)
+    if not is_full(activity):
+        return {"toast": {
+            "type": "success",
+            "content": "已标记为「想去」；如需报名请点「去报名」",
+        }}
+
+    if not _bot:
+        return {"toast": {
+            "type": "info",
+            "content": "活动已满；请在卡片上选择是否等空位",
+        }}
+    from .card_builder import build_vacancy_choice_card
+    try:
+        await _bot.send_card(build_vacancy_choice_card(
+            activity, get_apply_progress(activity)
+        ))
+    except Exception as e:  # noqa: BLE001 — 选择卡发不出去不影响态度
+        logger.warning(f"发送空位选择卡片失败: {e}")
+    return {"toast": {
+        "type": "info",
+        "content": "活动已满，请选择是否等空位自动报名",
+    }}
+
+
+async def _card_want_queue(activity_id: str, activity_name: str) -> dict:
+    """用户选择：活动满员时，有空位自动报名。"""
+    activity = await _fetch_activity(activity_id)
+    if activity is None:
+        return {"toast": {"type": "error", "content": "获取活动信息失败"}}
+    if not is_full(activity):
+        return {"toast": {
+            "type": "info",
+            "content": "当前已不满了，可直接点「去报名」报名",
+        }}
+    try:
+        await _ensure_enroll_queue().add(activity_id, reason="full")
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"加入补位队列失败 {activity_id}: {e}")
+        return {"toast": {"type": "error", "content": "加入补位监控失败，请稍后重试"}}
+    return {"toast": {
+        "type": "success",
+        "content": "已加入补位监控，有空位会自动报名",
+    }}
+
+
+async def _card_want_decline(activity_id: str, activity_name: str) -> dict:
+    """用户选择：只标记想去，不等空位。"""
+    try:
+        await _ensure_enroll_queue().remove(activity_id)
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"移除补位队列失败 {activity_id}: {e}")
+    return {"toast": {"type": "success", "content": "只标记想去，不监控空位"}}
 
 
 async def _send_schedule_confirm_card(activity: SecondClass, schedule_desc: str) -> None:
@@ -1186,6 +1233,10 @@ async def _on_sc_card_action(action_value: dict, open_message_id: str, operator_
         return await _card_set_attitude(
             activity_id, activity_name, action[3:], operator_open_id
         )
+    elif action == "sc_want_queue":
+        return await _card_want_queue(activity_id, activity_name)
+    elif action == "sc_want_decline":
+        return await _card_want_decline(activity_id, activity_name)
     elif action == "sc_children":
         return await _card_children(activity_id, activity_name)
     elif action == "sc_check_start":
@@ -2386,9 +2437,9 @@ def register(ctx: AppContext) -> None:
     _init_from_ctx(ctx)
 
     # 注册卡片交互处理器
-    for action in ["sc_want", "sc_maybe", "sc_skip", "sc_confirm_schedule",
-                    "sc_ignore", "sc_interested", "sc_join", "sc_cancel",
-                    "sc_children", "sc_check_start", "sc_check_stop"]:
+    for action in ["sc_want", "sc_maybe", "sc_skip", "sc_want_queue", "sc_want_decline",
+                    "sc_confirm_schedule", "sc_ignore", "sc_interested", "sc_join",
+                    "sc_cancel", "sc_children", "sc_check_start", "sc_check_stop"]:
         ctx.register_card_handler(action, get_card_action_handler())
 
     registry = ctx.registry

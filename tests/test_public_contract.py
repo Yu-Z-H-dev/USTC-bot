@@ -50,7 +50,8 @@ def test_secondclass_registration(monkeypatch):
         "sc_preference", "sc_sign", "sc_stats",
     }
     assert set(actions) == {
-        "sc_want", "sc_maybe", "sc_skip", "sc_confirm_schedule", "sc_ignore",
+        "sc_want", "sc_maybe", "sc_skip", "sc_want_queue", "sc_want_decline",
+        "sc_confirm_schedule", "sc_ignore",
         "sc_interested", "sc_join", "sc_cancel", "sc_children", "sc_check_start", "sc_check_stop",
     }
     assert all(callable(handler) for handler in actions.values())

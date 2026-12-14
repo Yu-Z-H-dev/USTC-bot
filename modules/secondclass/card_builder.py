@@ -423,6 +423,55 @@ class ActivityCardBuilder:
         }
 
 
+def build_vacancy_choice_card(activity: SecondClass, progress: str) -> dict:
+    """「想去」但活动已满时，让用户自己决定是否等空位自动报名。"""
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": "📝 活动已满，是否等空位？"},
+            "template": "orange",
+        },
+        "elements": [
+            {
+                "tag": "div",
+                "text": {
+                    "tag": "lark_md",
+                    "content": (
+                        f"**{activity.name}**\n"
+                        f"当前报名已满（{progress}）。\n"
+                        "出现空位时，需要我自动帮你报名吗？"
+                    ),
+                },
+            },
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "是，有空位帮我报名"},
+                        "type": "primary",
+                        "value": {
+                            "action": "sc_want_queue",
+                            "activity_id": activity.id,
+                            "activity_name": activity.name,
+                        },
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "不用，只标记想去"},
+                        "type": "default",
+                        "value": {
+                            "action": "sc_want_decline",
+                            "activity_id": activity.id,
+                            "activity_name": activity.name,
+                        },
+                    },
+                ],
+            },
+        ],
+    }
+
+
 def _build_simple_notification_card(
     title: str,
     activity_name: str,

@@ -190,17 +190,54 @@ class CardAttitudeActionTest(unittest.IsolatedAsyncioTestCase):
         await sc._card_set_attitude("a1", "活动", SKIP)
         self.assertEqual((await self.store.get("a1")).user_verdict, SKIP)
 
-    async def test_want_triggers_enroll(self) -> None:
-        """点想去会立刻尝试报名，并把结论回报。"""
-        from modules.secondclass.enroll_service import EnrollOutcome, EnrollStatus
-
-        outcome = EnrollOutcome(EnrollStatus.FULL, "活动", "⏳ 名额已满", should_monitor=True)
+    async def test_want_does_not_enroll_when_not_full(self) -> None:
+        """点想去只写态度；未满员不自动报名，报名交给「去报名」。"""
         with patch.object(sc, "_fetch_activity", AsyncMock(return_value=_act("a1"))), \
-                patch.object(sc, "_attempt_enroll", AsyncMock(return_value=outcome)):
+                patch.object(sc, "_attempt_enroll", AsyncMock()) as attempt:
             result = await sc._card_set_attitude("a1", "活动", WANT)
 
+        attempt.assert_not_called()
         self.assertEqual((await self.store.get("a1")).user_verdict, WANT)
+        self.assertIn("去报名", result["toast"]["content"])
+
+    async def test_want_full_asks_vacancy_choice(self) -> None:
+        """满员时发选择卡，不自动报名也不自动入队。"""
+        activity = _act("a1")
+        activity.data["applyNum"] = 100
+        bot = MagicMock()
+        bot.send_card = AsyncMock(return_value=True)
+        with patch.object(sc, "_fetch_activity", AsyncMock(return_value=activity)), \
+                patch.object(sc, "_attempt_enroll", AsyncMock()) as attempt, \
+                patch.object(sc, "_bot", bot):
+            result = await sc._card_set_attitude("a1", "活动", WANT)
+
+        attempt.assert_not_called()
+        self.assertEqual((await self.store.get("a1")).user_verdict, WANT)
+        bot.send_card.assert_awaited_once()
+        card = bot.send_card.await_args.args[0]
+        actions = [b["value"]["action"] for el in card["elements"] for b in el.get("actions", [])]
+        self.assertEqual(actions, ["sc_want_queue", "sc_want_decline"])
+        self.assertIn("满", result["toast"]["content"])
+
+    async def test_want_queue_choice_adds_queue_only_after_confirm(self) -> None:
+        activity = _act("a1")
+        activity.data["applyNum"] = 100
+        queue = MagicMock()
+        queue.add = AsyncMock()
+        with patch.object(sc, "_fetch_activity", AsyncMock(return_value=activity)), \
+                patch.object(sc, "_ensure_enroll_queue", return_value=queue):
+            result = await sc._card_want_queue("a1", "活动")
+
+        queue.add.assert_awaited_once()
         self.assertIn("补位", result["toast"]["content"])
+
+    async def test_want_decline_removes_queue(self) -> None:
+        queue = MagicMock()
+        queue.remove = AsyncMock()
+        with patch.object(sc, "_ensure_enroll_queue", return_value=queue):
+            result = await sc._card_want_decline("a1", "活动")
+        queue.remove.assert_awaited_once_with("a1")
+        self.assertIn("只标记想去", result["toast"]["content"])
 
     async def test_join_does_not_write_attitude(self) -> None:
         """「去报名」只报名，不该顺手打上「想去」。"""

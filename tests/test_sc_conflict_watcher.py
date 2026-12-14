@@ -114,23 +114,18 @@ class OccupancyTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_filters_and_want_ids(self) -> None:
+    def test_filters_only_enrolled(self) -> None:
         occupied = load_occupancy(self.db, want_ids={"w1"}, now=NOW)
         ids = {o.activity_id for o in occupied}
-        self.assertEqual(ids, {"e1", "w1"})
-        self.assertEqual(
-            {o.source for o in occupied}, {"enrolled", "want"}
-        )
+        self.assertEqual(ids, {"e1"})
+        self.assertEqual({o.source for o in occupied}, {"enrolled"})
 
     def test_missing_db_is_safe(self) -> None:
         self.assertEqual(load_occupancy(Path("/nonexistent.db"), now=NOW), [])
 
 
-class AiWantDoesNotOccupyTest(unittest.IsolatedAsyncioTestCase):
-    """AI 判的「想去」不该占位，否则两个都没报上的活动会互相锁死。
-
-    规格 §6.2（2026-11-05 修订）：占位只认**用户亲手**标的想去。
-    """
+class WantDoesNotOccupyTest(unittest.IsolatedAsyncioTestCase):
+    """“想去”只是兴趣态度，不占位；占位只认真实已报名。"""
 
     async def asyncSetUp(self) -> None:
         import modules.secondclass as sc
@@ -191,22 +186,19 @@ class AiWantDoesNotOccupyTest(unittest.IsolatedAsyncioTestCase):
         await self.store.set_ai("ai1", WANT, "AI 觉得不错")
         self.assertIsNone(await self._sc._find_conflict_for(self._target()))
 
-    async def test_user_want_still_blocks(self) -> None:
-        """用户亲手标的 want 仍然占位。"""
+    async def test_user_want_does_not_block(self) -> None:
+        """用户亲手标 want 也不再占位。"""
         from modules.secondclass.attitude import WANT
 
         await self.store.set_user("ai1", WANT)
-        conflict = await self._sc._find_conflict_for(self._target())
-        self.assertIsNotNone(conflict)
-        self.assertEqual(conflict.activity_name, "AI 觉得不错")
+        self.assertIsNone(await self._sc._find_conflict_for(self._target()))
 
-    async def test_user_want_beats_ai_skip(self) -> None:
-        """用户标 want、AI 标 skip → 以用户为准，仍然占位。"""
+    async def test_user_want_not_occupying_when_ai_skip(self) -> None:
         from modules.secondclass.attitude import SKIP, WANT
 
         await self.store.set_ai("ai1", SKIP, "不感兴趣")
         await self.store.set_user("ai1", WANT)
-        self.assertIsNotNone(await self._sc._find_conflict_for(self._target()))
+        self.assertIsNone(await self._sc._find_conflict_for(self._target()))
 
 
 class FindConflictTest(unittest.TestCase):

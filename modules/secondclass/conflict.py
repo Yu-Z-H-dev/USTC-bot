@@ -5,10 +5,9 @@
 **占位集合**（谁在占用时间）：
 
     已报名（applied=1，未结束）
-    ∪ 有效值=想去 且 未报名 且 未过期   ← 用户明确想去但还没报上的活动
 
-第二条是本轮新增的：以前只按"已报名"算，导致 A 满员在等、B 有空位时 B 直接报上，
-两个撞车。现在"想去"也算占位，且一旦改态度就立刻释放。
+“想去”只是兴趣态度，不再等同于真实报名，也不参与占位/冲突判定。
+2026-12-14 解耦：想去不再自动报名，也不再阻止其他活动报名。
 
 不参与判定的（沿用既有口径）：
   - 系列活动容器（is_series=1）
@@ -47,7 +46,7 @@ class Occupied:
     name: str
     start: datetime
     end: datetime
-    source: str = "enrolled"   # enrolled / want
+    source: str = "enrolled"   # 仅真实已报名
 
 
 def parse_hold(raw: str | None) -> Optional[tuple[datetime, datetime]]:
@@ -88,7 +87,8 @@ def load_occupancy(
 ) -> list[Occupied]:
     """从快照库读出占位时间段（同步实现，调用方负责丢线程池）。"""
     now = now or datetime.now()
-    want = set(want_ids)
+    # want_ids 保留参数兼容；解耦后不再把“想去”当作已占用。
+    _ = want_ids
     result: list[Occupied] = []
     if not Path(db_path).exists():
         return result
@@ -115,7 +115,7 @@ def load_occupancy(
             continue
         if str(form or "0") == "1":
             continue
-        if not applied and activity_id not in want:
+        if not applied:
             continue
 
         parsed = parse_hold(hold_raw)
@@ -132,7 +132,7 @@ def load_occupancy(
             name=name or "未知活动",
             start=start,
             end=end,
-            source="enrolled" if applied else "want",
+            source="enrolled",
         ))
     return result
 
