@@ -12,7 +12,7 @@
 ----
 只盯临场项目（st-60min ~ et+60min），每 60 秒对每个项目调：
 
-    GET /item/scItem/queryById        -> st/et/status/updateTime
+    GET /item/scItem/queryById        -> st/et/status/updateTime/qrSignoffClosed
     GET /item/sign/basicInfo/{id}/1   -> flag（0 未确认 / 1 开放 / 2 窗口外）、签退名单
 
 把「时间变更 / 窗口开启 / 即将关闭 / 窗口关闭未签退 / 已签退」即时推给用户，
@@ -34,7 +34,7 @@ from src.utils.logger import get_logger
 
 from .db import ActivityRepository, SecondClassDB
 from .my_hours import patch_participation_times
-from .windows import signin_check, signin_close, signout_check, signout_close
+from .windows import signin_close, signout_close
 
 logger = get_logger("module.secondclass.sign_watch")
 
@@ -309,25 +309,12 @@ class SignWatcher:
                 timeout=15,
             )
             if isinstance(info, dict):
-                # show=0/1 表示窗口内，show=2 表示窗口外。
-                # 0 不可武断解释为关闭，保留原始三态避免漏报或错误转换。
+                # 官方前端用三态标记窗口；0 不可武断解释为关闭，
+                # 保留原始三态避免漏报或错误转换。
                 flag = str(info.get("flag")) if str(info.get("flag")) in ("0", "1", "2") else None
                 signed = _sign_state(info, self._username)
         except Exception as e:  # noqa: BLE001 — 没签名接口/未开放时很常见
             logger.debug(f"签退窗口状态不可用「{act.name}」: {e}")
-
-        # 签到状态：只在活动进行中查询，用于完成通知与截止提醒措辞
-        signed_in: bool | None = None
-        if start <= now <= end:
-            try:
-                info_in = await asyncio.wait_for(
-                    service.get_result(f"/item/sign/basicInfo/{item_id}/0"),
-                    timeout=15,
-                )
-                if isinstance(info_in, dict):
-                    signed_in = _sign_state(info_in, self._username)
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"签到状态不可用「{act.name}」: {e}")
 
         et_changed = (
             previous_et is not None
@@ -335,7 +322,7 @@ class SignWatcher:
         )
         if et_changed:
             # 新窗口重新开始计数，旧的 open/close/检测结果都作废
-            for key in ("open", "closed", "check:signin", "check:signout"):
+            for key in ("open", "closed"):
                 entry.get("notified", {}).pop(key, None)
 
         closed_now = now > end
@@ -350,6 +337,7 @@ class SignWatcher:
             if closed_now and unsigned:
                 self._mark(entry, "closed", now)
 
+        # ② 窗口开启：不推送消息，只通知内部协调器（自用版）。
         window_opened = (
             flag == "1" and not closed_now and (previous_flag in ("0", "2") or first_seen)
         )
@@ -359,42 +347,16 @@ class SignWatcher:
         # ③ 窗口提前关闭：只在第 45 分钟检测点之前提醒，避免和检测结果重复。
         window_closed = flag == "2" and previous_flag == "1"
         if (window_closed and signed is not True and not self._seen(entry, "closed")
-                and now < signout_check(end)):
+                and now < signout_close(end)):
             await self._notify_closed(act, end, signed)
             self._mark(entry, "closed", now)
 
         # ④ 首次观测就发现已结束且未签退（bot 重启/刚加上守望）
         if (first_seen and closed_now and unsigned and not self._seen(entry, "closed")
-                and now < signout_check(end)):
+                and now < signout_close(end)):
             if now - end <= timedelta(minutes=FIRST_CLOSE_GRACE_MINUTES):
                 await self._notify_closed(act, end, signed)
                 self._mark(entry, "closed", now)
-
-        # ⑤ 窗口第 45 分钟检测：未完成 → 提醒；已完成 → 报告完成。
-        check_in = signin_check(start)
-        if (check_in <= now < signin_close(start)
-                and not self._seen(entry, "check:signin")):
-            if signed_in is True:
-                text = f"✅ 二课「{act.name}」签到完成。"
-            else:
-                text = (f"⚠️ 二课「{act.name}」签到窗口已过 45 分钟，"
-                        f"还没检测到签到，请尽快。")
-            await self._send(act, text)
-            self._mark(entry, "check:signin", now)
-
-        check_out = signout_check(end)
-        if (check_out <= now < signout_close(end)
-                and not self._seen(entry, "check:signout")):
-            if signed is True:
-                text = f"✅ 二课「{act.name}」签退完成。"
-            elif flag == "2":
-                text = (f"⚠️ 二课「{act.name}」签退窗口已关闭，"
-                        f"尚未检测到签退，请尽快联系组织方补签。")
-            else:
-                text = (f"⚠️ 二课「{act.name}」签退窗口已过 45 分钟，"
-                        f"还没检测到签退，请尽快。")
-            await self._send(act, text)
-            self._mark(entry, "check:signout", now)
 
         entry["st"] = start.strftime("%Y-%m-%d %H:%M:%S")
         entry["et"] = end.strftime("%Y-%m-%d %H:%M:%S")
@@ -402,8 +364,6 @@ class SignWatcher:
             entry["flag"] = flag
         if signed is not None:
             entry["signed"] = signed
-        if signed_in is not None:
-            entry["signed_in"] = signed_in
         entry["updated_at"] = now.isoformat(timespec="seconds")
 
     # ── 回写 ──────────────────────────────────────────

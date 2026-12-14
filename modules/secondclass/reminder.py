@@ -1,11 +1,9 @@
-"""第二课堂参加提醒 —— 窗口开始后第 15 分钟推送第一次卡片。
+"""第二课堂参加提醒 —— 开始前 30 分钟、结束时刻各一次。
 
 设计（通用功能，release 保留、默认关闭，由 config secondclass.reminders.enabled 控制）：
   - 独立轻量 asyncio 循环，每 tick（默认 60s）读一次最新扫描快照；
-  - 窗口规则见 windows.py：签到 = 开始前 45 分钟至开始后 15 分钟；
-    签退 = 结束前 15 分钟至结束后 45 分钟；
-  - 本模块只负责每个窗口的第一次提醒（窗口开始后第 15 分钟）；
-    第 45 分钟的签到/签退检测与结果通知由 sign_watch 负责；
+  - 只发两次提醒：活动开始前 30 分钟（参加 + 签到），活动结束时刻（签退）；
+  - 不再做第 45 分钟检测、完成报告或窗口关闭提醒；
   - 提交作品提醒：参与形式 form=1 的已报名活动没有现场开始/签退，改为在
     hold_time.end（提交截止）的前一天 12:00 推送提交提醒；判定不依赖 tick
     窗口——过了提醒时刻而截止未到就补发，已过截止则不再提醒；
@@ -25,14 +23,10 @@ from pathlib import Path
 
 from pyustc.young import SecondClass  # noqa: F401 - 类型引用
 
+from src.config.settings import get_settings
 from src.utils.logger import get_logger
 
-from .windows import (
-    signin_check,
-    signin_first_remind,
-    signout_check,
-    signout_first_remind,
-)
+from .windows import signin_remind, signout_remind
 
 logger = get_logger("module.secondclass.reminder")
 
@@ -41,7 +35,7 @@ TICK_SECONDS = 60
 # 提交作品类提醒：窗口开启前 / 截止前各提前 12 小时
 SUBMIT_ADVANCE = timedelta(hours=12)
 STATE_PRUNE_DAYS = 3
-# 窗口规则集中在 windows.py，这里只负责第一次提醒。
+# 时间点集中在 windows.py：开始前 30 分钟、结束时刻。
 
 _bot = None
 _project_root: Path | None = None
@@ -139,9 +133,9 @@ class ReminderScheduler:
             return "二课参加提醒已在运行"
         self._task = asyncio.create_task(self._loop(tick_seconds))
         logger.info(
-            f"二课参加提醒已启动：窗口开始后 15 分钟首次提醒（每 {tick_seconds}s 检查）"
+            f"二课参加提醒已启动：开始前 30 分钟 / 结束时刻各一次（每 {tick_seconds}s 检查）"
         )
-        return "二课参加提醒已启动（窗口开始后 15 分钟首次提醒）"
+        return "二课参加提醒已启动（开始前 30 分钟 / 结束时刻各一次）"
 
     def stop(self) -> str:
         if self._task and not self._task.done():
@@ -218,15 +212,14 @@ class ReminderScheduler:
                 if fresh:
                     start_at, end_at = fresh
 
-            # 第一次提醒：窗口开始后第 15 分钟，且必须在第 45 分钟检测点之前。
-            start_first = signin_first_remind(start_at)
-            start_check = signin_check(start_at)
-            start_fire = start_first <= now < start_check
-            end_first = signout_first_remind(end_at) if end_at is not None else None
-            end_check = signout_check(end_at) if end_at is not None else None
+            # 只有两个提醒点：开始前 30 分钟、结束时刻。
+            # 开始提醒只补发到活动开始前；结束提醒允许在结束后 30 分钟内补发。
+            start_at_remind = signin_remind(start_at)
+            start_fire = start_at_remind <= now < start_at
+            end_at_remind = signout_remind(end_at) if end_at is not None else None
             end_fire = bool(
-                end_first is not None and end_check is not None
-                and end_first <= now < end_check
+                end_at_remind is not None
+                and end_at_remind <= now < end_at_remind + timedelta(minutes=30)
             )
 
             if start_fire and not self._state.already_fired(act.id, "start"):
@@ -352,22 +345,22 @@ class ReminderScheduler:
 
         from .view import get_display_time, get_place_info
 
-        button_cfg = self._card_buttons()
         if kind == "start":
             text = (
-                f"⏰ 二课「{act.name}」签到窗口已开启 15 分钟，请及时签到～\n\n"
+                f"📣 二课「{act.name}」即将开始\n"
+                f"请参加活动并完成签到。\n\n"
                 f"时间：{get_display_time(act, 'hold_time')}\n"
                 f"地点：{get_place_info(act)}"
             )
-            title = "⏰ 签到窗口已开启"
+            title = "📣 活动即将开始"
         else:
             text = (
-                f"🔔 二课「{act.name}」签退窗口已开启 15 分钟，"
-                f"如项目需要签退请尽快～\n\n"
-                f"签退有效期：活动结束前 15 分钟至结束后 45 分钟\n"
+                f"📣 二课「{act.name}」已结束\n"
+                f"请及时完成签退。\n\n"
                 f"时间：{get_display_time(act, 'hold_time')}"
             )
-            title = "🔔 签退窗口已开启"
+            title = "📣 活动已结束"
+        button_cfg = self._card_buttons()
 
         from .card_builder import ActivityCardBuilder, ActivityListRequest, CardDisplayConfig
         # 卡片构建也放进 try：否则构建阶段抛错会跳过下面的撤销逻辑，

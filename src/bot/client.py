@@ -8,7 +8,7 @@ from typing import Any, Callable, Coroutine, Optional
 
 from lark_oapi import Client as LarkClient
 from lark_oapi.api.im.v1 import (
-    CreateMessageRequest,
+            CreateMessageRequest,
     CreateMessageRequestBody,
     P2ImMessageReceiveV1,
 )

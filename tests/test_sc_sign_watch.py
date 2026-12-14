@@ -187,19 +187,6 @@ class SignWatchTest(unittest.IsolatedAsyncioTestCase):
         await watcher.check_once()
         self.assertEqual(len(bot.texts), fired, "窗口内不得重复催促")
 
-    async def test_sign_in_completion_reported_at_checkpoint(self) -> None:
-        """签到窗口第 45 分钟（活动开始时）报告签到完成。"""
-        detail = _detail("i1", "2026-11-29 19:00:00", "2026-11-29 22:00:00")
-        info = _info(flag=True, signed=False, unsigned=True)
-        bot = FakeBot()
-        watcher = self._watcher(detail, info, bot=bot)
-        watcher.fake_service.signin = {"flag": "1",
-                                       "signList": [f"测试甲({ME})"], "unSignList": []}
-
-        self.now.set(datetime(2026, 11, 29, 19, 0))
-        await watcher.check_once()
-        self.assertTrue(any("签到完成" in text for text in bot.texts))
-
     async def test_et_change_alerts_and_mentions_unsigned(self) -> None:
         detail = _detail("i1", "2026-11-29 19:00:00", "2026-11-29 22:00:00")
         info = _info(flag=False)
@@ -248,17 +235,6 @@ class SignWatchTest(unittest.IsolatedAsyncioTestCase):
         info["flag"] = "0"
         await watcher.check_once()
         self.assertFalse(any("窗口已关闭" in text for text in bot.texts))
-
-
-    async def test_sign_out_completion_reported_at_checkpoint(self) -> None:
-        detail = _detail("i1", "2026-11-29 19:00:00", "2026-11-29 21:11:00")
-        info = _info(flag=True, signed=True, unsigned=False)
-        bot = FakeBot()
-        watcher = self._watcher(detail, info, bot=bot)
-
-        self.now.set(datetime(2026, 11, 29, 21, 41))
-        await watcher.check_once()
-        self.assertTrue(any("签退完成" in text for text in bot.texts))
 
     async def test_no_requests_when_nothing_in_window(self) -> None:
         # 把活动挪到明天，守望范围外

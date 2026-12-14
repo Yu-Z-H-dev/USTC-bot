@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-
 from pyustc.young import SecondClass
 from pyustc.young.second_class import Status
 
@@ -31,7 +30,6 @@ from .view import (
 logger = get_logger("module.secondclass.card")
 
 DEFAULT_MAX_PER_CARD = 20
-
 
 @dataclass(frozen=True)
 class CardDisplayConfig:
@@ -58,7 +56,6 @@ def _can_join(act: SecondClass) -> bool:
 # 按钮留着只会点出一个失败。
 _CANCELABLE_STATUSES = frozenset({Status.APPLYING, Status.PUBLISHED})
 
-
 def _status_in(act: SecondClass, allowed: frozenset) -> bool:
     """状态在集合内则返回 True；状态读取失败时保守返回 True（保持原有行为）。"""
     try:
@@ -76,7 +73,7 @@ def abnormal_status_note(act: SecondClass) -> str:
     try:
         if act.status is Status.ABNORMAL:
             return (
-                "⚠️ 平台标记为「异常结项」，"
+                "⚠️ 平台标记为「异常结项」，部分操作可能不可用；"
                 "如有疑问请回到第二课堂小程序确认活动状态。"
             )
     except (KeyError, TypeError, AttributeError):
@@ -324,7 +321,7 @@ class ActivityCardBuilder:
             is_ignored = act.id in request.ignored_ids
             # 只覆盖 is_ignored，其余字段整体继承。
             # 不要改回逐字段重建：那样每新增一个 CardButtonConfig 字段都必须
-            # 手动补齐。
+            # 手动补齐，避免新增字段时漏改。
             cfg = replace(
                 request.button_config,
                 is_ignored=is_ignored,

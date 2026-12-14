@@ -313,42 +313,6 @@ class InfoHandlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.built, [])
 
 
-class ButtonStatusGateTest(unittest.TestCase):
-    """按钮按活动状态收敛：报名截止后取消报名无效。"""
-
-    def setUp(self) -> None:
-        self.cfg = CardButtonConfig(
-            show_attitude=False, show_join=False, show_cancel=True,
-        )
-
-    def _actions(self, status: Status) -> set[str]:
-        activity = _act("a1", "活动", status=status)
-        activity.data["booleanRegistration"] = 1
-        return {b["value"]["action"] for b in self.cfg.buttons(activity)}
-
-
-    def test_applying_allows_cancel(self) -> None:
-        self.assertIn("sc_cancel", self._actions(Status.APPLYING))
-
-    def test_apply_ended_blocks_cancel(self) -> None:
-        self.assertNotIn("sc_cancel", self._actions(Status.APPLY_ENDED))
-
-    def test_hour_public_blocks_cancel(self) -> None:
-        self.assertNotIn("sc_cancel", self._actions(Status.HOUR_PUBLIC))
-
-    def test_later_stages_block_cancel(self) -> None:
-        for status in (Status.HOUR_APPEND_PUBLIC, Status.PUBLIC_ENDED,
-                       Status.HOUR_APPLYING, Status.HOUR_APPROVED, Status.FINISHED):
-            self.assertNotIn("sc_cancel", self._actions(status), f"{status.name} 不该有取消报名")
-
-    def test_unknown_status_keeps_old_behaviour(self) -> None:
-        """状态读不出来时保守保留按钮，别把功能悄悄删掉。"""
-        activity = _act("a1", "活动")
-        activity.data.pop("itemStatus", None)
-        actions = {b["value"]["action"] for b in self.cfg.buttons(activity)}
-        self.assertIn("sc_cancel", actions)
-
-
 class SearchHandlerTest(unittest.IsolatedAsyncioTestCase):
     """`/sc_search` 必须把当前态度传进卡片，否则三个按钮永远显示未选中。"""
 

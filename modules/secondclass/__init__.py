@@ -15,7 +15,7 @@
   /sc_check start|stop|status                — 管理后台定时扫描
   /sc_sign [on|off|status]                    — 科气值签到 + 每日自动签到开关；on 启用每日自动签到、off 停用、status 查询
   /sc_sign                                    — 立即手动签到一次（无参）
-  /sc_stats [on/off/status]                   — 学习统计卡片（学时/科气值/参与项目）+ 每日定时汇报开关（缺省 22:30）
+    /sc_stats [on/off/status]                   — 学习统计卡片（学时/科气值/参与项目）+ 每日定时汇报开关（缺省 22:30）
 
 筛选模式（config 的 secondclass.mode）：
   normal  — AI 判定 + 感兴趣/不感兴趣 + 态度隐藏 + 课表时段，全部生效
@@ -1895,7 +1895,7 @@ class ScInfoHandler(CommandHandler):
 
         abnormal = [a for a in activities if a.status is Status.ABNORMAL]
         if abnormal:
-            summary += f"\n⚠️ 其中 {len(abnormal)} 个异常结项"
+            summary += f"\n⚠️ 其中 {len(abnormal)} 个异常结项，部分操作可能不可用"
         await _bot.send_text(summary)
 
         for name, items in segments:

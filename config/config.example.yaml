@@ -63,9 +63,8 @@ secondclass:
     reconcile_on_start: false
     reconcile_every_scans: 1
 
-  # 签到窗口：开始前 45 分钟 ~ 开始后 15 分钟；签退窗口：结束前 15 分钟 ~ 结束后 45 分钟。
-  # 每个窗口：开始后第 15 分钟发卡片；第 45 分钟检测，未完成提醒、已完成报告。
-  reminders:        # 同时控制首次卡片与第 45 分钟检测
+  # 只发两次：开始前 30 分钟（参加 + 签到）、结束时刻（签退）。
+  reminders:        # 是否启用这两个时间点的提醒
     enabled: false
   watch:            # 只读监测临近活动的签到、签退窗口（开关由 reminders.enabled 控制）
     interval_seconds: 60
