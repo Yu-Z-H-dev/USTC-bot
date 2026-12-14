@@ -1,6 +1,7 @@
 """Tests for the final EAMS timetable parser/cache behind /course_list."""
 from __future__ import annotations
 
+import asyncio
 from datetime import date, time
 
 from modules.course_assist.course_list import (
@@ -97,3 +98,50 @@ def test_cache_stale_or_bad(tmp_path):
     path = tmp_path / "timetable.json"
     path.write_text("not json", encoding="utf-8")
     assert load_cache(path) is None
+
+def test_course_list_all_accepts_student_id(tmp_path, monkeypatch):
+    import modules.course_assist.course_list as cl
+    from src.config.settings import Account
+
+    calls = []
+
+    async def fake_fetch(auth, *, today=None, account=None):
+        calls.append(account.username if account else None)
+        return parse_timetable(
+            _vm(), semester_id=42, teach_week=1,
+            anchor_monday=date(2026, 9, 7),
+        )
+
+    monkeypatch.setattr(cl, "fetch_timetable", fake_fetch)
+    monkeypatch.setattr(
+        "src.accounts.split_account_arg",
+        lambda args, **kw: (Account("PB00000027", "pw"), [], None),
+    )
+    handler = cl.CourseListHandler(lambda: object(), tmp_path)
+    text = asyncio.run(handler.handle(["all", "PB00000027"]))
+    assert "全部周次" in text
+    assert calls == ["PB00000027"]
+
+
+def test_course_list_week_accepts_student_id(tmp_path, monkeypatch):
+    import modules.course_assist.course_list as cl
+    from src.config.settings import Account
+
+    calls = []
+
+    async def fake_fetch(auth, *, today=None, account=None):
+        calls.append(account.username if account else None)
+        return parse_timetable(
+            _vm(), semester_id=42, teach_week=1,
+            anchor_monday=date(2026, 9, 7),
+        )
+
+    monkeypatch.setattr(cl, "fetch_timetable", fake_fetch)
+    monkeypatch.setattr(
+        "src.accounts.split_account_arg",
+        lambda args, **kw: (Account("PB00000027", "pw"), [], None),
+    )
+    handler = cl.CourseListHandler(lambda: object(), tmp_path)
+    text = asyncio.run(handler.handle(["PB00000027"]))
+    assert "周" in text and "全部周次" not in text
+    assert calls == ["PB00000027"]

@@ -348,51 +348,34 @@ class CourseListHandler(CommandHandler):
     async def handle(self, args: list[str]) -> str:
         from src.accounts import split_account_arg
 
-        account, rest, err = split_account_arg(args, allow_bare=True)
+        raw = list(args)
+        mode = "week"
+        if raw and raw[0].lower() == "all":
+            mode = "all"
+            raw = raw[1:]
+
+        account, rest, err = split_account_arg(raw, allow_bare=True)
         if err:
             return err
-        args = rest
+        if rest:
+            # 兼容 /course_list -u <学号> all / /course_list <学号> all
+            if mode == "week" and len(rest) == 1 and rest[0].lower() == "all":
+                mode = "all"
+            else:
+                return self.get_usage()
 
-        if not args:
-            tt, notice = await self._get_timetable(account=account)
-            if tt is None:
-                return notice
-            week = current_week(tt)
-            return f"{notice}\n{format_week(tt, week)}".strip()
-
-        sub = args[0].lower()
-        if sub == "refresh":
-            tt, notice = await self._get_timetable(refresh=True, account=account)
-            return notice if tt is None else f"{notice}\n{format_week(tt, current_week(tt))}".strip()
-        if sub == "all":
-            tt, notice = await self._get_timetable(account=account)
-            return notice if tt is None else f"{notice}\n{format_all(tt)}".strip()
-        if sub == "next":
-            tt, notice = await self._get_timetable(account=account)
-            if tt is None:
-                return notice
-            week = current_week(tt) + 1
-            return f"{notice}\n{format_week(tt, week)}".strip()
-        if sub == "week" and len(args) == 2:
-            sub = args[1]
-        try:
-            week = int(sub)
-        except ValueError:
-            return self.get_usage()
         tt, notice = await self._get_timetable(account=account)
         if tt is None:
             return notice
-        return f"{notice}\n{format_week(tt, week)}".strip()
+        body = format_all(tt) if mode == "all" else format_week(tt, current_week(tt))
+        return f"{notice}\n{body}".strip()
 
     def get_usage(self) -> str:
         return (
-            "/course_list              - 本周课表\n"
-            "/course_list all          - 本学期全部课表\n"
-            "/course_list next         - 下一周\n"
-            "/course_list <周次>       - 指定周次\n"
-            "/course_list refresh      - 强制刷新课表快照\n"
-            "/course_list <学号>       - 开发版：查看指定账号课表"
+            "/course_list [学号]          - 本周课表\n"
+            "/course_list all [学号]      - 本学期全部课表\n"
+            "学号可省略；开发版可指定其他账号（如 /course_list all PB00000027）"
         )
 
     def get_usage_simple(self) -> str:
-        return "/course_list [all|next|<周次>|refresh]  - 查看最终课表"
+        return "/course_list [all] [学号]  - 查看最终课表"

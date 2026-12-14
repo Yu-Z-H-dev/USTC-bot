@@ -7,11 +7,9 @@
   /course_report status         → 查看状态
   /course_report once [学号 密码] → 立即生成一次报告（可选指定账号账密登录）
 
-  /course_list                    → 查看选课结束后的最终课表（本周）
-  /course_list all                → 本学期全部课表
-  /course_list next               → 下一周
-  /course_list <周次>             → 指定周次
-  /course_list <学号>             → 开发版：查看指定账号课表
+  /course_list [学号]             → 查看选课结束后的最终课表（本周）
+  /course_list all [学号]         → 本学期全部课表
+  学号可选；开发版可指定其他账号，如 /course_list all PB00000027
 
   /course_vacancy add CODE,...  → 添加空位监控课程
   /course_vacancy remove CODE   → 移除
