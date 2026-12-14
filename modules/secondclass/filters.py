@@ -34,6 +34,8 @@ class FilterContext:
     include_interested_restore: bool = True
     use_ai_cache: bool = True
     force_ai_review: bool = False
+    # 推送路径只保留 want；/sc_valid 主动查看保留全部分数档。
+    ai_push_only: bool = False
     # 注：曾有一个 drop_overlapping 开关（True = 重叠者直接过滤掉），但没有任何
     # 调用方设置它，导致 /sc_interested overlay 成为不可达死命令，已整体移除。
     # 现在重叠恒为「保留并打【重】标签」。

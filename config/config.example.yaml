@@ -2,11 +2,9 @@
 # 仅在可信私聊中部署，限制飞书应用可用范围。关闭自动任务不禁止手动写操作。
 
 ustc:
-  # 填写至少一个本人的统一身份认证账号。多账号可复制下面两行，学号和密码均加引号。
-  accounts:
-    - username: ""
-      password: ""
-  default: ""       # 默认学号；留空时使用列表中第一个账号
+  # 仅支持一个本人账号；学号和密码均加引号。
+  username: ""
+  password: ""
   totp_secret: ""   # 兼容字段，留空即可
 
 feishu:
@@ -67,10 +65,9 @@ secondclass:
 
   # 签到窗口：开始前 45 分钟 ~ 开始后 15 分钟；签退窗口：结束前 15 分钟 ~ 结束后 45 分钟。
   # 每个窗口：开始后第 15 分钟发卡片；第 45 分钟检测，未完成提醒、已完成报告。
-  reminders:        # 窗口开始后第 15 分钟的首次提醒
+  reminders:        # 同时控制首次卡片与第 45 分钟检测
     enabled: false
-  watch:            # 只读监测临近活动的签到、签退窗口
-    enabled: false
+  watch:            # 只读监测临近活动的签到、签退窗口（开关由 reminders.enabled 控制）
     interval_seconds: 60
     pre_start_minutes: 60
     post_end_minutes: 60
@@ -89,13 +86,17 @@ secondclass:
     enabled: false
     api_key: ""     # 启用时必填 api_key、model、user_info
     model: ""
-    user_info: ""   # 仅填写筛选偏好，不填身份信息或凭据
+    user_info: ""   # 仅填写筛选偏好，不填身份信息或凭据；自然语言即可
     base_url: ""    # 可选：OpenAI 兼容服务地址，留空使用 SDK 默认值
     system_prompt_file: "config/prompts/system_prompt.md"
     user_prompt_file: "config/prompts/user_prompt.md"
-    temperature: 0.3
+    temperature: 0.0
     timeout: 30
-    max_concurrency: 3
+    max_concurrency: 5
+    want_threshold: 70     # ≥ 该分数才推送
+    maybe_threshold: 40    # maybe 区间下限，只在 /sc_valid 查看
+    deadline_seconds: 120  # 整轮 AI 硬截止
+    failure_threshold: 3   # 连续失败熔断，此后直接推送
     retry_max: 3
     retry_base_delay: 2.0
     retry_max_delay: 60.0

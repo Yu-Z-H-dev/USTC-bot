@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -170,7 +171,15 @@ class ReminderScheduler:
             return
 
         from .db import ActivityRepository
-        activities = await ActivityRepository().list_enrolled(db_path)
+        # 启动瞬间扫描器可能正在写快照；SQLite 锁冲突通常一秒内恢复。
+        for attempt in (0, 1):
+            try:
+                activities = await ActivityRepository().list_enrolled(db_path)
+                break
+            except sqlite3.OperationalError as exc:
+                if attempt or "locked" not in str(exc).lower():
+                    raise
+                await asyncio.sleep(1)
         if not activities:
             return
 

@@ -251,13 +251,12 @@ class SecondClassConfig:
         self.calendar_sync_delete_on_cancel: bool = cal.get("delete_on_cancel", True)  # 取消时删日程
         self.calendar_sync_reconcile_on_start: bool = cal.get("reconcile_on_start", True)  # 启动对账
         self.calendar_sync_reconcile_every_scans: int = int(cal.get("reconcile_every_scans", 1) or 1)  # 每 N 次扫描对账
-        # 参加提醒：签到/签退窗口关闭前 15 分钟推送卡片（通用功能，默认关）
+        # 签到/签退提醒与检测的统一开关：首次卡片 + 第 45 分钟检测（默认关）
         rem = data.get("reminders", {})
         self.reminders_enabled: bool = rem.get("enabled", False)
         # 签退窗口守望：60 秒级盯临场项目，不依赖 15 分钟全量扫描。
         # 只影响「正在进行/1 小时内开始」的已报名项目，平时零请求。
         watch = data.get("watch", {})
-        self.watch_enabled: bool = watch.get("enabled", True)
         self.watch_interval_seconds: int = max(
             20, int(watch.get("interval_seconds", 60) or 60)
         )

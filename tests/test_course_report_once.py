@@ -127,26 +127,6 @@ class CourseReportHandlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("正在生成", result)
         create_task.assert_called_once()
 
-    async def test_handler_once_with_account_creates_task(self):
-        from src.config.settings import Account
-
-        handler = course_module.CourseReportHandler()
-        with patch(
-            "src.accounts.get_account",
-            return_value=Account("PB00000025", "secret"),
-        ), patch("asyncio.create_task", side_effect=lambda coro: coro.close()) as create_task:
-            result = await handler.handle(["once", "PB00000025"])
-        self.assertIn("正在生成", result)
-        create_task.assert_called_once()
-
-    async def test_handler_once_unknown_account(self):
-        handler = course_module.CourseReportHandler()
-        with patch("src.accounts.get_account", return_value=None), \
-             patch("asyncio.create_task", side_effect=lambda coro: coro.close()) as create_task:
-            result = await handler.handle(["once", "PB00000025"])
-        self.assertIn("未配置学号", result)
-        create_task.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

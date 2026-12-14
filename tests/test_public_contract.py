@@ -21,7 +21,15 @@ def test_module_set_and_auth_backend():
     root = Path(__file__).resolve().parents[1]
     packages = {p.parent.name for p in (root / "modules").glob("*/__init__.py")}
     assert packages == {"base", "grade", "net", "venue_booking", "course_assist", "secondclass"}
-    assert (root / "src" / "credential_auth" / "__init__.py").is_file()
+    assert not (root / "src" / "credential_auth").exists()
+    assert (root / "src" / "accounts.py").is_file()
+
+
+def test_public_account_book_is_single_account():
+    from src import accounts
+
+    _, _, err = accounts.split_account_arg(["PB00000031"])
+    assert err and "仅支持默认账号" in err
 
 
 def test_secondclass_registration(monkeypatch):
@@ -57,7 +65,7 @@ def test_secondclass_settings():
         "sign_on_start", "sign_time", "sign_notify", "stats_on_start", "stats_time", "stats_notify",
         "calendar_sync_enabled", "calendar_sync_delete_on_cancel", "calendar_sync_reconcile_on_start",
         "calendar_sync_reconcile_every_scans", "reminders_enabled",
-        "watch_enabled", "watch_interval_seconds", "watch_pre_start_minutes", "watch_post_end_minutes",
+        "watch_interval_seconds", "watch_pre_start_minutes", "watch_post_end_minutes",
         "watch_max_items", "watch_notify", "preference_sample_limit",
         "vacancy_monitor_enabled", "vacancy_monitor_interval_minutes",
     }

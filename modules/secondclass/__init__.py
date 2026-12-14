@@ -709,6 +709,15 @@ async def _reconcile_calendar_on_start() -> None:
         logger.error(f"启动日历对账失败: {e}", exc_info=True)
 
 
+def _ai_status_text() -> str:
+    """供 /health 读取当前 AI 筛选状态；未初始化时明确说未启用。"""
+    pm = _preference_manager
+    ai = getattr(pm, "_ai_instance", None) if pm is not None else None
+    if ai is None:
+        return "未启用（尚未初始化）"
+    return ai.status_text()
+
+
 def _ensure_preferences() -> UserPreferenceManager:
     global _preference_manager
     if _preference_manager is None:
@@ -763,6 +772,7 @@ def _filter_context(
     enrolled: bool | None = None,
     use_ai_cache: bool = True,
     force_ai_review: bool = False,
+    ai_push_only: bool | None = None,
 ) -> FilterContext:
     """构造筛选上下文 —— **唯一**把模式翻译成能力开关的地方。
 
@@ -784,6 +794,7 @@ def _filter_context(
         allowed_statuses=allowed_statuses,
         use_ai_cache=use_ai_cache,
         force_ai_review=force_ai_review,
+        ai_push_only=(source == "scan") if ai_push_only is None else ai_push_only,
         source=source,
     )
 
@@ -1076,7 +1087,8 @@ async def _card_confirm_schedule(activity_id: str, activity_name: str) -> dict:
 
 
 async def _filter_hidden_by_attitude(
-    activities: list[SecondClass], *, hide_skip: bool = True
+    activities: list[SecondClass], *, hide_skip: bool = True,
+    hide_ai_skip: bool = True,
 ) -> list[SecondClass]:
     """默认列表过滤：有效值=别推了 不显示；系列被标别推了时子活动一并隐藏。
 
@@ -1094,7 +1106,12 @@ async def _filter_hidden_by_attitude(
     out: list[SecondClass] = []
     for activity in activities:
         if hide_skip and effective.get(activity.id) == SKIP:
-            continue
+            record = records.get(activity.id)
+            # /sc_valid 需要能看到 AI 判为 skip 的活动；用户亲手标“别推了”的仍隐藏。
+            if record is not None and record.user_verdict == SKIP:
+                continue
+            if hide_ai_skip or record is None or record.ai_verdict != SKIP:
+                continue
         parent_id = activity.data.get("parentId")
         if parent_id and parent_eff.get(parent_id) == SKIP:
             record = records.get(activity.id)
@@ -1676,7 +1693,9 @@ class ScValidHandler(CommandHandler):
         # 默认列表按「有效值」过滤：别推了的不显示；all 模式与 overlap 模式看全量
         if not show_all and policy.attitude:
             before = len(result.kept)
-            result.kept = await _filter_hidden_by_attitude(result.kept)
+            result.kept = await _filter_hidden_by_attitude(
+                result.kept, hide_ai_skip=False
+            )
             if len(result.kept) != before:
                 logger.info(f"按态度隐藏 {before - len(result.kept)} 个活动")
 
@@ -2371,12 +2390,12 @@ def register(ctx: AppContext) -> None:
     if cfg.secondclass.calendar_sync_enabled:
         health.spawn("引导·日历对账", _reconcile_calendar_on_start())
 
-    # 启动参加提醒（开始前 N 分钟 / 结束时，根据配置，默认关）
+    # 启动签到/签退提醒与检测（统一开关，默认关）
     if cfg.secondclass.reminders_enabled:
         health.spawn("引导·参加提醒", _auto_start_reminder())
 
-    # 启动签退窗口守望（60 秒级，只盯临场项目；默认开）
-    if cfg.secondclass.watch_enabled and _auth:
+    # 启动签到/签退检测守望（与提醒共用 reminders.enabled）
+    if cfg.secondclass.reminders_enabled and _auth:
         health.spawn("引导·签退守望", _auto_start_watch())
 
     # 启动感兴趣活动空位监测（独立轮询，默认开）
@@ -2391,6 +2410,7 @@ def register(ctx: AppContext) -> None:
     health.register_provider(
         "第二课堂", lambda: _scanner.get_status() if _scanner is not None else None
     )
+    health.register_provider("AI筛选", _ai_status_text)
 
     logger.info("第二课堂模块已注册")
 
@@ -2456,7 +2476,7 @@ async def _auto_start_watch():
             notify=cfg.secondclass.watch_notify,
         )
         msg = _sign_watcher.start()
-        logger.info("签退守望已自动启动（配置 watch.enabled=true）: %s", msg)
+        logger.info("签到/签退检测守望已自动启动（配置 reminders.enabled=true）: %s", msg)
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001

@@ -219,6 +219,26 @@ def test_login_redirect_leaving_the_site_is_refused():
         asyncio.run(run())
 
 
+def test_account_id_is_detected_from_accounts_page():
+    """首页只有 /accounts 链接时，回退到账户列表页识别 ID。"""
+    def handler(request):
+        if "caslogin" in str(request.url):
+            return httpx.Response(302, headers={"Location": "/"})
+        if request.url.path == "/":
+            return response('<a href="/accounts">账户</a>')
+        if request.url.path == "/accounts":
+            return response(f'<a href="/account/{ACCOUNT}/out_school">出校</a>')
+        return response("missing", 404)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run():
+        async with await Session.open(FakeAuth(), None, transport=transport) as session:
+            return session.account_id
+
+    assert asyncio.run(run()) == ACCOUNT
+
+
 def test_account_id_is_detected_from_the_landing_page():
     site = Site()
     site_login = lambda request: response(f'<a href="/account/{ACCOUNT}/out_school">出校</a>')

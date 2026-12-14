@@ -79,6 +79,7 @@ class UserPreferenceManager:
             prefer_cached=prefer_cached,
             preference_manager=self,
             progress_cb=progress_cb,
+            push_only=context.ai_push_only,
         )
         return kept, filtered, keep_reasons
 

@@ -18,6 +18,7 @@ BASE_URL = "https://zczx.ustc.edu.cn"
 CAS_SERVICE = BASE_URL + "/caslogin"
 CAMPUS_TZ = dt.timezone(dt.timedelta(hours=8))
 PAGE_PATH = "/account/{account_id}/out_school"
+ACCOUNTS_PATH = "/accounts"
 
 STATUS_LABELS = {"1": "用户中止", "2": "一直开通", "3": "预约中止"}
 SCOPE_LABELS = {"2": "国内", "3": "国际"}
@@ -110,6 +111,16 @@ def _detect_account_id(landing: str) -> str | None:
     return match.group(1) if match else None
 
 
+async def _detect_account_id_from_accounts(client: httpx.AsyncClient) -> str | None:
+    """首页通常只有 /accounts 链接，账户 ID 在账户列表页里。"""
+    try:
+        response = await client.get(BASE_URL + ACCOUNTS_PATH)
+    except httpx.HTTPError:
+        return None
+    _check(response)
+    return _detect_account_id(response.text)
+
+
 def _single(form, selector: str) -> str:
     nodes = form.select(selector)
     if len(nodes) != 1:
@@ -178,6 +189,8 @@ class Session:
             await client.aclose()
             raise
         account = (account_id or "").strip() or _detect_account_id(landing)
+        if not account:
+            account = await _detect_account_id_from_accounts(client)
         if not account or not account.isdigit():
             await client.aclose()
             raise NetError("未找到网络通账户 ID，请确认该账号已开通出校访问")

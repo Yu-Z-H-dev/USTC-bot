@@ -225,51 +225,6 @@ class ScStatsCredentialRoutingTest(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         stats._bot = None
 
-    async def test_account_id_fetch_via_configured_credentials(self):
-        stats._bot = None
-        data = {
-            "username": "PB00000064",
-            "realname": "示例",
-            "period_total": 10.0,
-            "period_breakdown": {},
-            "scientific_value": 1,
-            "participated_total": 2,
-        }
-        from src.config.settings import Account
-
-        with patch("src.accounts.get_account", return_value=Account("PB00000064", "pw")), \
-             patch.object(
-                 stats, "_fetch_stats_with_credentials",
-                 new=AsyncMock(return_value=data),
-             ) as fetch:
-            out = await stats.ScStatsHandler().handle(["PB00000064"])
-        fetch.assert_awaited_once_with("PB00000064", "pw")
-        self.assertIn("示例", out)
-        self.assertIn("PB00000064", out)
-
-    async def test_account_without_password(self):
-        stats._bot = None
-        from src.config.settings import Account
-
-        with patch("src.accounts.get_account", return_value=Account("PB00000064", "")), \
-             patch.object(stats, "_fetch_stats_with_credentials") as fetch:
-            out = await stats.ScStatsHandler().handle(["PB00000064"])
-        fetch.assert_not_called()
-        self.assertIn("密码", out)
-
-    async def test_feature_not_available_error_passthrough(self):
-        stats._bot = None
-        from src.config.settings import Account
-        from src.sessions import FeatureNotAvailable
-
-        with patch("src.accounts.get_account", return_value=Account("PB00000064", "pw")), \
-             patch.object(
-                 stats, "_fetch_stats_with_credentials",
-                 new=AsyncMock(side_effect=FeatureNotAvailable("本版本不支持账号密码登录，请使用默认账号")),
-             ):
-            out = await stats.ScStatsHandler().handle(["PB00000064"])
-        self.assertIn("不支持", out)
-
 
 if __name__ == "__main__":
     unittest.main()
