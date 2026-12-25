@@ -36,6 +36,7 @@ _APPLIED = {
     "get_participated": False,
     "cas_timeout": False,
     "eams_timeout": False,
+    "eams_student_id": False,
 }
 
 
@@ -410,6 +411,67 @@ def _patch_eams_timeout() -> None:
     logger.info("pyustc 垫片：已为 EAMSClient 设置超时 connect=10s/read=30s")
 
 
+def _patch_eams_student_id() -> None:
+    """兼容 EAMS 改版：/for-std/course-table 不再 302 到 /info/<studentId>。
+
+    官方 1.2.1 的 EAMSClient.__aenter__ 从最终 URL 路径末段取 student id；
+    2026-12 后该请求直接 200 停在 /for-std/course-table，页面里才带
+    ``var studentId = <id>;`` / ``currentURI = '/for-std/course-table/info/<id>'``，
+    原逻辑抛 "Failed to get student id"。这里在 URL 不是数字时回退到页面内解析，
+    其余（校区/学期 option 解析）与上游保持一致。
+    """
+    import re
+
+    import pyustc.eams.client as eams_mod
+
+    if _APPLIED["eams_student_id"]:
+        return
+
+    try:
+        src = inspect.getsource(eams_mod.EAMSClient.__aenter__)
+    except OSError:
+        src = ""
+    if "studentId" in src:
+        # 上游已自行修复（URL 之外也解析页面）时跳过
+        _APPLIED["eams_student_id"] = True
+        return
+
+    async def aenter_fixed(self):
+        results = await asyncio.gather(
+            *(c.get("/for-std/course-table") for c in self._clients)
+        )
+        if not all(res.is_success for res in results):
+            raise RuntimeError("Failed to get course table")
+
+        student_id = results[0].url.path.split("/")[-1]
+        if not student_id.isdigit():
+            text = results[0].text
+            m = re.search(r"var\s+studentId\s*=\s*(\d+)", text) or re.search(
+                r"/for-std/course-table/info/(\d+)", text
+            )
+            student_id = m.group(1) if m else ""
+        if not student_id.isdigit():
+            raise RuntimeError("Failed to get student id")
+        self._student_id = int(student_id)
+
+        matches = re.finditer(
+            r'<option([^>]*)value="(\d+)"[^>]*>(.+?)</option>', results[0].text
+        )
+        for match in matches:
+            full_attr = match.group(1)
+            value = int(match.group(2))
+            semester = eams_mod.Semester.from_text(match.group(3))
+            self._semesters[semester] = value
+            if "selected" in full_attr:
+                self._current_semester = value
+
+        return self
+
+    eams_mod.EAMSClient.__aenter__ = aenter_fixed
+    _APPLIED["eams_student_id"] = True
+    logger.info("pyustc 垫片：已修补 EAMSClient.__aenter__（student id 回退页面解析）")
+
+
 def apply_pyustc_compat() -> None:
     """一次性应用全部垫片（幂等，可安全多次调用）。"""
     patches = (
@@ -423,6 +485,7 @@ def apply_pyustc_compat() -> None:
         _patch_young_timeout,
         _patch_cas_timeout,
         _patch_eams_timeout,
+        _patch_eams_student_id,
     )
     for patch in patches:
         try:

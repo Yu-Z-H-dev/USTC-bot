@@ -417,7 +417,7 @@ class PingHandler(CommandHandler):
 
 
 class AccountHandler(CommandHandler):
-    """列出 config.yaml 中配置的账号（只显示学号，不显示密码）。"""
+    """显示当前配置的账号（不显示密码）。"""
 
     async def handle(self, args: list[str]) -> str:
         from src.accounts import accounts_text
@@ -425,7 +425,7 @@ class AccountHandler(CommandHandler):
         return accounts_text()
 
     def get_usage(self) -> str:
-        return "/account - 查看已配置账号（默认账号带 *，不显示密码）"
+        return "/account - 查看当前账号"
 
 
 class HealthHandler(CommandHandler):

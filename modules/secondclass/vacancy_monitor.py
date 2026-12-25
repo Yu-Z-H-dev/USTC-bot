@@ -202,15 +202,17 @@ class VacancyMonitor:
         was_full = prev_limit > 0 and prev_num >= prev_limit
         has_spot = now_limit > 0 and now_num < now_limit
 
-        if was_full and has_spot and self._bot:
+        if was_full and has_spot:
+            if not self._bot:
+                return  # bot 未就绪，保留满员基线以便后续补发
             logger.info(f"空位提醒: {target['name']} ({now_num}/{now_limit})")
             try:
-                await self._send_vacancy_card(sc, now_num, now_limit)
+                delivered = await self._send_vacancy_card(sc, now_num, now_limit)
             except Exception as e:
-                # 未送达就不更新状态，下一轮仍判定为「满 → 有空位」从而重试。
-                # 原实现先无条件写入状态再判断，若发送时 bot 掉线/接口异常，
-                # 状态已推进为「未满」，was_full 从此恒为 False → 提醒永久丢失。
                 logger.error(f"空位提醒发送失败（保留原状态以便重试）: {e}")
+                return
+            if not delivered:
+                logger.warning(f"空位提醒未发送成功，保留满员状态以便重试: {sc.name}")
                 return
 
         # 仅在实际送达（或无需发送）时推进状态
@@ -244,18 +246,20 @@ class VacancyMonitor:
         notified: set[str] = set()
         for child in new_children:
             try:
-                await self._send_new_child_card(target["name"], child)
-                notified.add(child.id)
+                delivered = await self._send_new_child_card(target["name"], child)
             except Exception as e:
-                # 失败的子活动不计入已知，下一轮继续重试；已成功的不重发。
                 logger.error(f"系列新活动提醒发送失败: {child.name} ({e})")
-                break
+                continue
+            if delivered:
+                notified.add(child.id)
+            else:
+                logger.warning(f"系列新活动提醒未发送成功，下轮重试: {child.name}")
 
         # 仅记录「已成功通知」的子活动，并与当前集合取交集以保持状态有界
         self._known_children[series_id] = (known | notified) & current_ids
 
-    async def _send_vacancy_card(self, sc: SecondClass, now_num: int, now_limit: int) -> None:
-        """发送空位提醒卡片。"""
+    async def _send_vacancy_card(self, sc: SecondClass, now_num: int, now_limit: int) -> bool:
+        """发送空位提醒卡片，返回飞书客户端的结果。"""
         from .card_builder import _build_simple_notification_card
 
         card = _build_simple_notification_card(
@@ -266,10 +270,10 @@ class VacancyMonitor:
             action_label="📝 立即报名",
             action_type="sc_join",
         )
-        await self._bot.send_card(card)
+        return await self._bot.send_card(card)
 
-    async def _send_new_child_card(self, series_name: str, child: SecondClass) -> None:
-        """发送系列新子活动提醒。"""
+    async def _send_new_child_card(self, series_name: str, child: SecondClass) -> bool:
+        """发送系列新子活动提醒，返回飞书客户端的结果。"""
         from .card_builder import _build_simple_notification_card
         from .view import get_display_time
 
@@ -282,4 +286,4 @@ class VacancyMonitor:
             action_label="📝 立即报名",
             action_type="sc_join",
         )
-        await self._bot.send_card(card)
+        return await self._bot.send_card(card)

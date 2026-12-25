@@ -293,7 +293,7 @@ class GetGradeHandler(CommandHandler):
         if err:
             return err
         if rest:
-            return "用法: /get_grade [学号]\n（密码从 config.yaml 读取，无需输入）"
+            return "用法: /get_grade"
 
         import asyncio
 
@@ -310,8 +310,7 @@ class GetGradeHandler(CommandHandler):
 
     def get_usage(self) -> str:
         return (
-            "/get_grade [学号]  - 查询成绩（带学号查指定账号，密码从配置读取；"
-            "不带则用默认账号）"
+            "/get_grade - 查询成绩"
         )
 
 

@@ -7,10 +7,7 @@
 
 为什么顺序重要：旧实现把 4/5/7 揉成一句「报名失败：活动不可报名或名额已满」，
 用户分不清该等空位、该改时间、还是该去签信息。这里每个分支都给出独立结论，
-调用方据此决定是否加入补位队列。
-
-`EnrollOutcome.should_monitor` 是唯一决定「要不要进补位队列」的开关，
-由本服务按规格判断，调用方不要自己猜。
+调用方可对满员结果发出候补邀请；是否入队必须由用户另行明确选择。
 """
 
 from __future__ import annotations
@@ -61,7 +58,6 @@ class EnrollOutcome:
     message: str
     conflict: Optional[Conflict] = None
     detail: str = ""
-    should_monitor: bool = False
 
     @property
     def ok(self) -> bool:
@@ -88,11 +84,13 @@ class EnrollmentService:
         refresher: Optional[Refresher] = None,
         conflict_finder: Optional[ConflictFinder] = None,
         schedule_checker: Optional[ScheduleChecker] = None,
+        on_applied: Callable[[SecondClass], None] | None = None,
     ):
         self._auth = auth
         self._refresher = refresher
         self._conflict_finder = conflict_finder
         self._schedule_checker = schedule_checker
+        self._on_applied = on_applied
 
     # ── 主流程 ────────────────────────────────────────────────────────
 
@@ -147,15 +145,13 @@ class EnrollmentService:
                     name,
                     f"⏳《{name}》名额已满，且与《{conflict.activity_name}》时间冲突"
                     + (f"（{conflict.window}）" if conflict.window else "")
-                    + "。已加入补位监控；若届时仍冲突，会提醒你",
+                    + "，未报名。",
                     conflict=conflict,
-                    should_monitor=True,
                 )
             return EnrollOutcome(
                 EnrollStatus.FULL,
                 name,
-                f"⏳《{name}》名额已满（{_progress(activity)}），已加入补位监控，有空位会自动报名",
-                should_monitor=True,
+                f"⏳《{name}》名额已满（{_progress(activity)}），未报名",
             )
 
         if conflict is not None:
@@ -201,6 +197,8 @@ class EnrollmentService:
             ys = await self._auth.create_youth_service()
             try:
                 applied = await activity.apply(force=False, auto_cancel=False)
+                if applied and self._on_applied is not None:
+                    self._on_applied(activity)
             finally:
                 await ys.__aexit__(None, None, None)
         except asyncio.CancelledError:
@@ -212,7 +210,7 @@ class EnrollmentService:
             return EnrollOutcome(
                 EnrollStatus.NETWORK_ERROR,
                 name,
-                f"❌ 报名失败：接口异常（{type(e).__name__}），请稍后重试",
+                f"⚠️ 报名结果无法确认（{type(e).__name__}），请先核对官方报名记录",
                 detail=str(e),
             )
 
@@ -226,15 +224,14 @@ class EnrollmentService:
 
     @staticmethod
     def _classify_server_error(message: str, name: str) -> EnrollOutcome:
-        """把服务端拒绝归类：名额满 → 进监控；时间冲突 → 冲突；其余原样透出。"""
+        """区分服务端报满和其他拒绝；这里不修改候补队列。"""
         text = message or ""
         if any(key in text for key in ("名额", "已满", "上限", "人数")):
             return EnrollOutcome(
                 EnrollStatus.FULL,
                 name,
-                f"⏳《{name}》名额已满，已加入补位监控，有空位会自动报名",
+                f"⏳《{name}》名额已满，未报名",
                 detail=text,
-                should_monitor=True,
             )
         return EnrollOutcome(
             EnrollStatus.SERVER_REJECTED,

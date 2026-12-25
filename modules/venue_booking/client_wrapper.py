@@ -290,8 +290,8 @@ class VenueClientWrapper:
 		username: str | None = None,
 	):
 		cfg = get_settings()
-		# 指定账号的客户端必须记住自己的学号：token 失效时才能用正确账号重获，
-		# 否则会拿默认账号的新 token 去冒充指定账号。
+		# 客户端必须记住配置账号的学号：token 失效时才能用正确账号重获，
+		# 否则会拿默认账号的新 token 去冒充配置账号。
 		self._username = username or cfg.ustc.username
 		self._use_cache = use_cache
 		self._direct_token = token

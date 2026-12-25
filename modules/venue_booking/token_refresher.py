@@ -194,7 +194,7 @@ def _load_default_username() -> str:
 
 
 def _load_default_password(username: str | None = None) -> str:
-    """读取 config.yaml 中指定账号（缺省为默认账号）的密码。
+    """读取 config.yaml 中当前账号的密码。
 
     :raises RuntimeError: 配置缺失或不匹配时。
     """
@@ -206,11 +206,11 @@ def _load_default_password(username: str | None = None) -> str:
         account = cfg.default_account
     if account is None:
         raise RuntimeError(
-            "config.yaml 未配置该账号密码，无法自动重获场馆 token"
+            "config.yaml 未配置账号密码，无法自动重获场馆 token"
         )
     if not account.password:
         raise RuntimeError(
-            "config.yaml 缺少该账号的 password，无法自动重获场馆 token"
+            "config.yaml 缺少账号的 password，无法自动重获场馆 token"
         )
     return account.password
 
@@ -220,7 +220,7 @@ async def refresh_sport_token_by_password(username: str, password: str) -> dict:
 
     与 refresh_sport_token 不同：
     - refresh_sport_token: 默认配置账号的账密/TGC → ticket → token
-    - 本函数: 调用方指定账密 → get_ticket → token（供 bot 命令中指定账号使用）
+    - 本函数: 调用方提供账密 → get_ticket → token
 
     登录经 src.sessions 会话门面分派到账密后端（含分类重试）；
     发布版未打包账密后端时透传 FeatureNotAvailable。

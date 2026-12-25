@@ -205,7 +205,7 @@ class OverlayFilter:
 class TimeFilter:
     """根据没空时间段过滤活动。
 
-    busy_schedule 是手工兜底表；schedule 是可选的日期数据源（开发版课表）。
+    busy_schedule 是手工兜底表；schedule 是可选的日期数据源（课表）。
     schedule(day) 返回 list[(start_time, end_time)] 表示明确课表，
     返回 None 表示不知道、回退手工表；返回 [] 表示明确没课。
     """

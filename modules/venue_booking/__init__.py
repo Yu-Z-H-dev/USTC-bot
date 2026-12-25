@@ -5,7 +5,7 @@
 
 命令列表：
   /sport_me                              — 个人信息
-  /sport_orders [学号]                   — 订单列表（支持指定账号）
+  /sport_orders                          — 订单列表
   /sport_addfriend <名字>                — 搜索好友
   /sport_punish                          — 惩罚详情
   /sport_friends                         — 好友列表 + 待处理申请（同意/拒绝按钮）
@@ -17,7 +17,6 @@
   /sport_update <字段> <新值>            — 改资料（写，白名单 + 确认卡片 → /my/update）
 
 也支持空格输入：/sport me 等价于 /sport_me
-带学号时支持所有命令：/sport_me PB1234、/sport_orders PB1234 等（密码从 config.yaml 读取）
 
 后台自动功能（D1-D3，由 config.yaml 的 venue_booking.enabled 控制）：
   - 每 5 分钟扫描邀请，推送邀请卡片（同意/拒绝）
@@ -229,7 +228,7 @@ async def _login_and_get_client(username: str, password: str, session_id: str) -
 
 
 async def _get_venue_client_for_handler(account, session_id: str | None = None) -> VenueClientWrapper:
-	"""Handler 通用客户端获取：指定账号则走账密登录，否则用全局单例。"""
+	"""Handler 通用客户端获取：使用当前配置账号。"""
 	if account is None:
 		if session_id:
 			return await _get_client_for_action({"session_id": session_id})
@@ -671,7 +670,7 @@ class SportMeHandler(CommandHandler):
         if err:
             return err
         if rest:
-            return "用法: /sport_me [学号]\n（密码从 config.yaml 读取，无需输入）"
+            return "用法: /sport_me"
         try:
             client = await _get_venue_client_for_handler(account)
             result = await client.my_current()
@@ -687,7 +686,7 @@ class SportMeHandler(CommandHandler):
             return f"❌ 查询失败: {e}"
 
     def get_usage(self) -> str:
-        return "/sport_me [学号]  - 个人信息（密码从配置读取）"
+        return "/sport_me - 个人信息"
 
 
 class SportOrdersHandler(CommandHandler):
@@ -698,7 +697,7 @@ class SportOrdersHandler(CommandHandler):
         if err:
             return err
         if rest:
-            return "用法: /sport_orders [学号]\n（密码从 config.yaml 读取，无需输入）"
+            return "用法: /sport_orders"
         try:
             session_id = ""
             if account is not None:
@@ -739,22 +738,18 @@ class SportOrdersHandler(CommandHandler):
             return f"❌ 查询失败: {e}"
 
     def get_usage(self) -> str:
-        return "/sport_orders [学号]  - 我的订单（密码从配置读取）"
+        return "/sport_orders - 我的订单"
 
 
 class SportAddFriendHandler(CommandHandler):
-    """搜索添加好友。格式: /sport_addfriend [-u 学号] <名字>
-
-    这里不允许裸学号：它既可能是账号，也可能是要搜的好友学号。
-    指定账号请用 -u。
-    """
+    """搜索添加好友。格式: /sport_addfriend <名字>"""
 
     async def handle(self, args: list[str]) -> str:
         account, keyword_args, err = _resolve_venue_account(args, allow_bare=False)
         if err:
             return err
         if not keyword_args:
-            return "用法: /sport_addfriend [-u 学号] <好友名字或学号>"
+            return "用法: /sport_addfriend <好友名字或学号>"
         keyword = " ".join(keyword_args)
         session_id = ""
         try:
@@ -781,7 +776,7 @@ class SportAddFriendHandler(CommandHandler):
             return f"❌ 搜索失败: {e}"
 
     def get_usage(self) -> str:
-        return "/sport_addfriend [-u 学号] <名字>  - 搜索添加好友"
+        return "/sport_addfriend <名字>  - 搜索添加好友"
 
 
 class SportFriendsHandler(CommandHandler):
@@ -792,7 +787,7 @@ class SportFriendsHandler(CommandHandler):
         if err:
             return err
         if rest:
-            return "用法: /sport_friends [学号]\n（密码从 config.yaml 读取，无需输入）"
+            return "用法: /sport_friends"
         session_id = ""
         try:
             if account is not None:
@@ -826,7 +821,7 @@ class SportFriendsHandler(CommandHandler):
             return f"❌ 查询失败: {e}"
 
     def get_usage(self) -> str:
-        return "/sport_friends [学号]  - 好友列表（密码从配置读取）"
+        return "/sport_friends - 好友列表"
 
 
 class SportPunishHandler(CommandHandler):
@@ -837,7 +832,7 @@ class SportPunishHandler(CommandHandler):
         if err:
             return err
         if rest:
-            return "用法: /sport_punish [学号]\n（密码从 config.yaml 读取，无需输入）"
+            return "用法: /sport_punish"
         try:
             client = await _get_venue_client_for_handler(account)
             result = await client.punish()
@@ -854,7 +849,7 @@ class SportPunishHandler(CommandHandler):
             return f"❌ 查询失败: {e}"
 
     def get_usage(self) -> str:
-        return "/sport_punish [学号]  - 惩罚/违约记录（密码从配置读取）"
+        return "/sport_punish - 惩罚/违约记录"
 
 
 # ── 2026-12 新增：命令参数解析辅助 ──────────────
@@ -897,7 +892,7 @@ def _extract_option(args: list[str], flags: tuple[str, ...]) -> tuple[str | None
 
 
 class SportStatsHandler(CommandHandler):
-    """运动统计（只读 GET /chart）。格式: /sport_stats [-u 学号] [-s 口径] [-t 项目]"""
+    """运动统计（只读 GET /chart）。格式: /sport_stats [-s 口径] [-t 项目]"""
 
     async def handle(self, args: list[str]) -> str:
         account, rest, err = _resolve_venue_account(args)
@@ -911,7 +906,7 @@ class SportStatsHandler(CommandHandler):
         if err:
             return err
         if rest:
-            return ("用法: /sport_stats [-u 学号] [-s week|month|year|total] [-t 项目]\n"
+            return ("用法: /sport_stats [-s week|month|year|total] [-t 项目]\n"
                     "例如：/sport_stats -s week -t 羽毛球")
 
         scene, err = validation.parse_scene(scene_text)
@@ -942,12 +937,12 @@ class SportStatsHandler(CommandHandler):
         return ""
 
     def get_usage(self) -> str:
-        return ("/sport_stats [-u 学号] [-s week|month|year|total] [-t 项目]  "
+        return ("/sport_stats [-s week|month|year|total] [-t 项目]  "
                 "- 运动统计（时长/天数/消耗/分项目）")
 
 
 class SportInviteHandler(CommandHandler):
-    """邀请同伴。格式: /sport_invite [-u 学号] <订单号> <好友昵称或学号>
+    """邀请同伴。格式: /sport_invite <订单号> <好友昵称或学号>
 
     写操作：先查订单与好友，出确认卡片，点「确认邀请」才真正发送。
     """
@@ -957,7 +952,7 @@ class SportInviteHandler(CommandHandler):
         if err:
             return err
         if len(rest) < 2:
-            return ("用法: /sport_invite [-u 学号] <订单号> <好友昵称或学号>\n"
+            return ("用法: /sport_invite <订单号> <好友昵称或学号>\n"
                     "例如：/sport_invite BO00000000000032 张三\n"
                     "（订单号用 /sport_orders 查；只显示确认卡片，点确认后才会发邀请）")
 
@@ -1009,11 +1004,11 @@ class SportInviteHandler(CommandHandler):
             return f"❌ 操作失败: {e}"
 
     def get_usage(self) -> str:
-        return "/sport_invite [-u 学号] <订单号> <好友昵称或学号>  - 邀请同伴（需确认）"
+        return "/sport_invite <订单号> <好友昵称或学号> - 邀请同伴（需确认）"
 
 
 class SportFriendDelHandler(CommandHandler):
-    """删除好友。格式: /sport_friend_del [-u 学号] <好友昵称或学号>
+    """删除好友。格式: /sport_friend_del <好友昵称或学号>
 
     写操作：先按关键字定位唯一好友，出确认卡片，点确认才删。
     """
@@ -1024,7 +1019,7 @@ class SportFriendDelHandler(CommandHandler):
             return err
         keyword = " ".join(rest).strip()
         if not keyword:
-            return ("用法: /sport_friend_del [-u 学号] <好友昵称或学号>\n"
+            return ("用法: /sport_friend_del <好友昵称或学号>\n"
                     "例如：/sport_friend_del 张三\n"
                     "（先出确认卡片，点「确认删除」才真正删除）")
 
@@ -1065,11 +1060,11 @@ class SportFriendDelHandler(CommandHandler):
         return ""
 
     def get_usage(self) -> str:
-        return "/sport_friend_del [-u 学号] <好友昵称或学号>  - 删除好友（需确认）"
+        return "/sport_friend_del <好友昵称或学号> - 删除好友（需确认）"
 
 
 class SportUpdateHandler(CommandHandler):
-    """修改个人资料。格式: /sport_update [-u 学号] <字段> <新值>
+    """修改个人资料。格式: /sport_update <字段> <新值>
 
     字段白名单：nickname / email / mobile / avatar（校验见 validation.py）；
     校验通过后只发确认卡片，点「确认修改」才提交。
@@ -1081,7 +1076,7 @@ class SportUpdateHandler(CommandHandler):
             return err
         if len(rest) < 2:
             fields = "、".join(f"{k}（{v}）" for k, v in validation.UPDATE_FIELDS.items())
-            return ("用法: /sport_update [-u 学号] <字段> <新值>\n"
+            return ("用法: /sport_update <字段> <新值>\n"
                     f"可改字段：{fields}\n"
                     "例如：/sport_update email zhangsan@mail.ustc.edu.cn\n"
                     "（先出确认卡片，点「确认修改」才会提交）")
@@ -1112,7 +1107,7 @@ class SportUpdateHandler(CommandHandler):
         return ""
 
     def get_usage(self) -> str:
-        return "/sport_update [-u 学号] <nickname|email|mobile|avatar> <新值>  - 改资料（需确认）"
+        return "/sport_update <nickname|email|mobile|avatar> <新值> - 改资料（需确认）"
 
 
 def register(ctx: AppContext) -> None:

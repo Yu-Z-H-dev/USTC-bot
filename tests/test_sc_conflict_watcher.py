@@ -5,15 +5,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from pyustc.young import SecondClass
 from pyustc.young.second_class import Status
 
+import modules.secondclass as sc
 from modules.secondclass.conflict import (
     Occupied,
     find_conflict,
@@ -21,7 +26,7 @@ from modules.secondclass.conflict import (
     load_occupancy,
     parse_hold,
 )
-from modules.secondclass.enroll_queue import CONFIRMED, DEAD, EXPIRED, WAITING, EnrollQueueStore
+from modules.secondclass.enroll_queue import AUTO, REMIND, CONFIRMED, DEAD, EXPIRED, WAITING, EnrollQueueStore, QueueItem
 from modules.secondclass.enroll_service import Conflict as EnrollConflict, EnrollOutcome, EnrollStatus
 from modules.secondclass.enroll_watcher import EnrollWatcher
 
@@ -264,7 +269,7 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_slot_open_enrolls(self) -> None:
-        await self.queue.add("a1")
+        await self.queue.add("a1", mode=AUTO)
         watcher = self._watcher(
             _act("a1"), EnrollOutcome(EnrollStatus.OK, "活动", "✅ 已报名《活动》")
         )
@@ -274,8 +279,62 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已自动报名成功", messages[0])
         self.assertEqual((await self.queue.get("a1")).state, CONFIRMED)
 
+    async def test_legacy_queue_migration_does_not_authorize(self) -> None:
+        path = Path(self._tmp.name) / "legacy.db"
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE enroll_queue (activity_id TEXT PRIMARY KEY, state TEXT,"
+                       "reason TEXT, conflict_id TEXT, added_at INTEGER, last_try_at INTEGER,"
+                       "tries INTEGER DEFAULT 0, notified_at INTEGER, notice_key TEXT)")
+            db.execute("INSERT INTO enroll_queue (activity_id,state,reason,added_at) VALUES (?,?,?,?)",
+                       ("a1", WAITING, "full", 100))
+        self.queue = EnrollQueueStore(path)
+        watcher = self._watcher(_act("a1"), EnrollOutcome(EnrollStatus.OK, "活动", "x"))
+        await watcher.poll_once()
+        self.assertEqual(self.service.calls, 0)
+        self.assertEqual((await self.queue.get("a1")).mode, "legacy")
+        await self.queue.add("a1", mode=AUTO)
+        await watcher.poll_once()
+        self.assertEqual(self.service.calls, 1)
+
+    async def test_remind_only_retries_delivery_never_submits(self) -> None:
+        await self.queue.add("a1", mode=REMIND)
+        watcher = self._watcher(_act("a1"), EnrollOutcome(EnrollStatus.OK, "活动", "x"))
+
+        async def notify(text):
+            self.messages.append(text)
+            return len(self.messages) > 1
+
+        watcher._notify = notify
+        await watcher.poll_once()
+        self.assertEqual((await self.queue.get("a1")).state, WAITING)
+        await watcher.poll_once()
+        await watcher.poll_once()
+        self.assertEqual(self.service.calls, 0)
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("未自动报名", self.messages[0])
+        self.assertEqual((await self.queue.get("a1")).state, CONFIRMED)
+
+    async def test_queue_from_other_account_is_not_processed(self) -> None:
+        await self.queue.add("a1", mode=AUTO, owner="other")
+        watcher = self._watcher(_act("a1"), EnrollOutcome(EnrollStatus.OK, "活动", "x"))
+        await watcher.poll_once()
+        self.assertEqual(self.service.calls, 0)
+
+    async def test_revoked_between_listing_and_lock_is_not_processed(self) -> None:
+        await self.queue.add("a1", mode=AUTO)
+        watcher = self._watcher(_act("a1"), EnrollOutcome(EnrollStatus.OK, "活动", "x"))
+
+        @asynccontextmanager
+        async def lock(activity_id):
+            await self.queue.remove(activity_id)
+            yield True
+
+        watcher._activity_lock = lock
+        await watcher.poll_once()
+        self.assertEqual(self.service.calls, 0)
+
     async def test_still_full_does_nothing(self) -> None:
-        await self.queue.add("a1")
+        await self.queue.add("a1", mode=AUTO)
         watcher = self._watcher(
             _act("a1", apply_num=100, limit=100),
             EnrollOutcome(EnrollStatus.FULL, "活动", "满"),
@@ -287,7 +346,7 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.queue.get("a1")).state, WAITING)
 
     async def test_conflict_notifies_once_and_waits(self) -> None:
-        await self.queue.add("a1")
+        await self.queue.add("a1", mode=AUTO)
         outcome = EnrollOutcome(
             EnrollStatus.CONFLICT, "活动", "冲突",
             conflict=EnrollConflict("e1", "羽毛球赛", "11-01 19:00~21:00"),
@@ -303,7 +362,7 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.queue.get("a1")).state, WAITING)
 
     async def test_expired_stops_monitoring(self) -> None:
-        await self.queue.add("a1")
+        await self.queue.add("a1", mode=AUTO)
         expired = _act("a1", apply_end="2026-11-01 10:00:00")  # 已过截止
         watcher = self._watcher(expired, EnrollOutcome(EnrollStatus.OK, "活动", "x"))
 
@@ -316,7 +375,7 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.queue.get("a1")).state, EXPIRED)
 
     async def test_already_applied_closes_silently(self) -> None:
-        await self.queue.add("a1")
+        await self.queue.add("a1", mode=AUTO)
         watcher = self._watcher(
             _act("a1", applied=True), EnrollOutcome(EnrollStatus.OK, "活动", "x")
         )
@@ -327,7 +386,7 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_activity_tolerates_transient_failures(self) -> None:
         """单次拉不到不等于活动没了：连续 3 次才判 dead。"""
-        await self.queue.add("a1")
+        await self.queue.add("a1", mode=AUTO)
         watcher = self._watcher(None, EnrollOutcome(EnrollStatus.OK, "活动", "x"))
 
         await watcher.poll_once()
@@ -340,7 +399,7 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_counter_resets_when_fetch_succeeds(self) -> None:
         """中间成功拉到一次，连续失败计数要清零。"""
-        await self.queue.add("a1")
+        await self.queue.add("a1", mode=AUTO)
         results = [None, None, _act("a1", apply_num=100, limit=100), None, None]
         calls = {"n": 0}
 
@@ -366,7 +425,7 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_schedule_conflict_notifies_once(self) -> None:
-        await self.queue.add("a1")
+        await self.queue.add("a1", mode=AUTO)
         outcome = EnrollOutcome(
             EnrollStatus.SCHEDULE_CONFLICT, "活动", "⚠️ 与上课时段重叠"
         )
@@ -378,8 +437,8 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second, [])
         self.assertEqual((await self.queue.get("a1")).state, WAITING)
 
-    async def test_other_error_notifies_once(self) -> None:
-        await self.queue.add("a1")
+    async def test_unknown_submission_result_stops_automatic_retries(self) -> None:
+        await self.queue.add("a1", mode=AUTO)
         outcome = EnrollOutcome(EnrollStatus.NETWORK_ERROR, "活动", "❌ 接口异常")
         watcher = self._watcher(_act("a1"), outcome)
         first = await watcher.poll_once()
@@ -388,8 +447,106 @@ class WatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(first), 1)
         self.assertEqual(second, [])
         item = await self.queue.get("a1")
-        self.assertEqual(item.tries, 2, "两轮都尝试过，但只提醒一次")
-        self.assertEqual(item.state, WAITING)
+        self.assertEqual(item.tries, 1)
+        self.assertEqual(item.state, DEAD)
+        self.assertIn("核对官方报名记录", first[0])
+
+
+class EnrollmentConcurrencyTest(unittest.IsolatedAsyncioTestCase):
+    async def _run_concurrent(self, *, revoke_queued=False, automatic_first=False, overlaps=True):
+        future = datetime.now() + timedelta(days=2)
+
+        def at(hour):
+            return future.replace(hour=hour, minute=0, second=0).strftime("%Y-%m-%d %H:%M:%S")
+
+        deadline = at(17)
+        manual = _act("manual", "manual", hold=(at(19), at(21)), apply_end=deadline)
+        queued_hold = (at(19), at(21)) if overlaps else (at(21), at(23))
+        queued = _act("queued", "queued", hold=queued_hold, apply_end=deadline)
+        first = queued if automatic_first else manual
+        active = QueueItem(queued.id, WAITING, mode=AUTO, owner="test-owner")
+        first_submitted, allow_finish, listed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        submitted = []
+
+        def get(activity_id):
+            return active if activity_id == queued.id else None
+
+        def waiting():
+            listed.set()
+            return [active]
+
+        def remove(_activity_id):
+            nonlocal active
+            active = None
+
+        async def apply(activity, **_):
+            submitted.append(activity.id)
+            if activity is first:
+                first_submitted.set()
+                await allow_finish.wait()
+            return True
+
+        queue = SimpleNamespace(list_waiting=AsyncMock(side_effect=waiting), get=AsyncMock(side_effect=get),
+                                record_try=AsyncMock(), update_state=AsyncMock(), mark_notified=AsyncMock(),
+                                remove=AsyncMock(side_effect=remove))
+        auth = SimpleNamespace(username="test-owner", create_youth_service=AsyncMock(
+            return_value=SimpleNamespace(__aexit__=AsyncMock()),
+        ))
+        bot = SimpleNamespace(send_text=AsyncMock(return_value=True))
+        tasks = []
+        with patch.object(sc, "_auth", auth), patch.object(sc, "_bot", bot), \
+                patch.object(sc, "_enroll_watcher", None), patch.object(sc, "_ensure_enroll_queue", return_value=queue), \
+                patch.object(sc, "_confirmed_occupancy", {}), \
+                patch.object(sc, "_get_latest_db", return_value=None), \
+                patch.object(sc, "_calendar_enabled", return_value=False), \
+                patch.object(sc, "_schedule_desc", return_value=None), \
+                patch.object(sc, "_fetch_activity", AsyncMock(side_effect={manual.id: manual, queued.id: queued}.__getitem__)), \
+                patch.object(SecondClass, "apply", autospec=True, side_effect=apply):
+            watcher = sc._ensure_watcher()
+            try:
+                def manual_action():
+                    return sc._card_join(manual.id, manual.name)
+
+                if automatic_first:
+                    tasks.append(asyncio.create_task(watcher.poll_once()))
+                    await asyncio.wait_for(first_submitted.wait(), 2)
+                    tasks.append(asyncio.create_task(manual_action()))
+                    if revoke_queued:
+                        result = await sc.ScQueueHandler().handle(["remove", queued.id])
+                        self.assertIn("未执行", result)
+                        queue.remove.assert_not_awaited()
+                else:
+                    tasks.append(asyncio.create_task(manual_action()))
+                    await asyncio.wait_for(first_submitted.wait(), 2)
+                    tasks.append(asyncio.create_task(watcher.poll_once()))
+                    await asyncio.wait_for(listed.wait(), 2)
+                    if revoke_queued:
+                        result = await sc.ScQueueHandler().handle(["remove", queued.id])
+                        self.assertIn("已停止", result)
+                        queue.remove.assert_awaited_once_with(queued.id)
+                await asyncio.sleep(0)  # allow the second operation to reach the shared write gate
+                self.assertEqual(submitted, [first.id])
+                allow_finish.set()
+                await asyncio.gather(*tasks)
+                expected = [first.id] if overlaps else [manual.id, queued.id]
+                self.assertEqual(submitted, expected)
+                if overlaps and (not revoke_queued or automatic_first):
+                    self.assertTrue(any("时间冲突" in call.args[0] for call in bot.send_text.await_args_list))
+            finally:
+                allow_finish.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_manual_success_blocks_overlapping_auto_without_snapshot(self) -> None:
+        await self._run_concurrent()
+
+    async def test_auto_success_blocks_overlapping_manual_while_revoke_reports_busy(self) -> None:
+        await self._run_concurrent(automatic_first=True, revoke_queued=True)
+
+    async def test_revoke_while_waiting_for_another_activity_prevents_submission(self) -> None:
+        await self._run_concurrent(revoke_queued=True)
+
+    async def test_non_overlapping_activities_can_both_succeed_serially(self) -> None:
+        await self._run_concurrent(overlaps=False)
 
 
 if __name__ == "__main__":

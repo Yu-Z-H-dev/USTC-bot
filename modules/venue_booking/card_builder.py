@@ -712,7 +712,7 @@ def build_friends_card(friends: list, requests: list | None = None, *,
 # ── 2026-12 新增：统计 / 邀请同伴 / 资料修改 / 删除好友确认 ───────
 
 def _with_session(value: dict, session_id: str = "") -> dict:
-	"""按钮 value 里带上 session_id（-u 指定账号时用来恢复对应登录态）。"""
+	"""按钮 value 里带上 session_id（用来恢复对应登录态）。"""
 	if session_id:
 		value["session_id"] = session_id
 	return value

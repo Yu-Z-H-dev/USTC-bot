@@ -12,7 +12,7 @@
 import asyncio
 import importlib
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 vacancy_mod = importlib.import_module("modules.secondclass.vacancy_monitor")
 VacancyMonitor = vacancy_mod.VacancyMonitor
@@ -27,6 +27,7 @@ class _FakeBot:
         if self.fail:
             raise RuntimeError("模拟发送失败")
         self.cards.append(card)
+        return True
 
 
 class _FakePM:
@@ -122,6 +123,40 @@ class VacancyCheckTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bot.cards), 1)
         self.assertEqual(monitor._last_apply["act-1"], (99, 100))
 
+    async def test_false_send_result_retries_vacancy_once(self):
+        bot = _FakeBot()
+        bot.send_card = AsyncMock(side_effect=[False, True])
+        monitor = VacancyMonitor(auth=None, preference_manager=None, bot=bot)
+        target = {"name": "测试活动"}
+        full = _FakeSC("act-1", data={"applyNum": 100, "peopleNum": 100})
+        available = _FakeSC("act-1", data={"applyNum": 99, "peopleNum": 100})
+
+        await monitor._check_vacancy(full, target)
+        await monitor._check_vacancy(available, target)
+        self.assertEqual(monitor._last_apply["act-1"], (100, 100))
+        self.assertEqual(bot.send_card.await_count, 1)
+
+        await monitor._check_vacancy(available, target)
+        self.assertEqual(monitor._last_apply["act-1"], (99, 100))
+        await monitor._check_vacancy(available, target)
+        self.assertEqual(bot.send_card.await_count, 2)
+
+    async def test_missing_bot_keeps_vacancy_pending(self):
+        monitor = VacancyMonitor(auth=None, preference_manager=None)
+        target = {"name": "测试活动"}
+        full = _FakeSC("act-1", data={"applyNum": 100, "peopleNum": 100})
+        available = _FakeSC("act-1", data={"applyNum": 99, "peopleNum": 100})
+
+        await monitor._check_vacancy(full, target)
+        await monitor._check_vacancy(available, target)
+        self.assertEqual(monitor._last_apply["act-1"], (100, 100))
+
+        bot = _FakeBot()
+        monitor.set_bot(bot)
+        await monitor._check_vacancy(available, target)
+        self.assertEqual(len(bot.cards), 1)
+        self.assertEqual(monitor._last_apply["act-1"], (99, 100))
+
     async def test_series_send_failure_retries_unnotified_children(self):
         """系列子活动发送失败 → 未成功的不计入已知，下一轮重试。"""
         bot = _FakeBot()
@@ -213,6 +248,30 @@ class SeriesNewChildrenTest(unittest.IsolatedAsyncioTestCase):
         ])
         await monitor._check_series_new_children(sc2, {"name": "系列活动"})
         self.assertEqual(len(monitor._bot.cards), 1)
+
+    async def test_false_send_result_retries_only_failed_series_child(self):
+        bot = _FakeBot()
+        bot.send_card = AsyncMock(side_effect=[True, False, True, True])
+        monitor = VacancyMonitor(auth=None, preference_manager=None, bot=bot)
+        target = {"name": "系列活动"}
+        old = _FakeSC("series-1", children=[_FakeSC("child-1")])
+        updated = _FakeSC("series-1", children=[
+            _FakeSC("child-1"), _FakeSC("child-2"), _FakeSC("child-3"), _FakeSC("child-4"),
+        ])
+
+        await monitor._check_series_new_children(old, target)
+        await monitor._check_series_new_children(updated, target)
+        self.assertEqual(monitor._known_children["series-1"], {"child-1", "child-2", "child-4"})
+
+        await monitor._check_series_new_children(updated, target)
+        self.assertEqual(monitor._known_children["series-1"],
+                         {"child-1", "child-2", "child-3", "child-4"})
+        await monitor._check_series_new_children(updated, target)
+        attempted_ids = [
+            call.args[0]["elements"][1]["actions"][0]["value"]["activity_id"]
+            for call in bot.send_card.await_args_list
+        ]
+        self.assertEqual(attempted_ids, ["child-2", "child-3", "child-4", "child-3"])
 
 
 class LifecycleTest(unittest.IsolatedAsyncioTestCase):

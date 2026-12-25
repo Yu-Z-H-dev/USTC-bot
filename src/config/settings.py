@@ -28,22 +28,8 @@ class Account:
 class USTCConfig:
     """账号配置。
 
-    支持两种写法（可混用）：
-
-        ustc:
-          PB00000064:
-            password: "..."
-          PB00000031: "..."
-          default: PB00000064        # 可省略；省略时用第一个账号
-
-    以及旧的单账号写法：
-
-        ustc:
-          username: PB00000064
-          password: "..."
-
-    对外仍暴露 username/password，且它们始终等于**默认账号**，
-    因此 AuthService、会话保鲜、扫描器等默认路径无需改动。
+    使用 ustc.username / ustc.password 配置本人账号。
+    对外暴露 username/password，供默认路径使用。
     """
 
     def __init__(self, data: dict):
@@ -58,7 +44,7 @@ class USTCConfig:
         )
         if default is None and default_id:
             logger.warning(
-                "ustc.default=%s 不在已配置账号中，改用其他账号", default_id
+                "ustc.default=%s 不在已配置账号中，改用默认账号", default_id
             )
         if default is None:
             # 未写 default 时：旧的 ustc.username 优先（保持升级前的默认账号），

@@ -7,7 +7,6 @@
 
 用法：
   /sc_stats             — 立即输出一张「我的第二课堂统计」卡片
-  /sc_stats 学号 密码   — 用指定账号登录并输出该账号的统计卡片
   /sc_stats on|start    — 开启每日定时推送（按配置时间，默认 22:30）
   /sc_stats off|stop    — 关闭每日定时推送
   /sc_stats status      — 查看今日数据 + 定时推送开关状态
@@ -138,7 +137,7 @@ async def _fetch_stats_with_credentials(
     username: str,
     password: str,
 ) -> dict:
-    """带账密登录查询指定账号的第二课堂统计。
+    """查询第二课堂统计。
 
     - 走 credential_auth：TGC 缓存命中免重登，账密登录自带分类重试；
     - YouthService 的构建与查询在同一 async 上下文（满足 ContextVar）。
@@ -148,7 +147,7 @@ async def _fetch_stats_with_credentials(
         from src.credential_auth import CredentialAuthBackend
     except ImportError as e:
         raise FeatureNotAvailable(
-            "本版本不支持账号密码登录，请使用默认账号"
+            "本版本不支持账号密码登录"
         ) from e
 
     from pyustc.young.service import YouthService
@@ -376,7 +375,6 @@ class ScStatsHandler(CommandHandler):
     """第二课堂学习统计命令。"""
 
     async def handle(self, args: list[str]) -> str:
-        # /sc_stats [学号]：指定账号时密码从 config.yaml 读取
         from src.accounts import split_account_arg
 
         account, rest, err = split_account_arg(args)
@@ -392,9 +390,9 @@ class ScStatsHandler(CommandHandler):
             except FeatureNotAvailable as e:
                 return f"❌ {e}"
             except SessionAuthError as e:
-                return f"❌ 指定账号登录失败：{e}"
+                return f"❌ 登录失败：{e}"
             except Exception as e:
-                return f"❌ 指定账号统计拉取失败：{e}"
+                return f"❌ 统计拉取失败：{e}"
             if not _bot:
                 return build_stats_markdown(data)
             await _bot.send_card(build_stats_card(data))
@@ -427,11 +425,11 @@ class ScStatsHandler(CommandHandler):
 
     def get_usage(self) -> str:
         return (
-            "/sc_stats [学号]  - 学习统计卡片（带学号查指定账号，密码从配置读取；不带则用默认账号）\n"
+            "/sc_stats - 学习统计卡片\n"
             "/sc_stats on        - 开启每日定时统计推送（时间见配置，缺省 22:30）\n"
             "/sc_stats off       - 关闭每日定时统计推送\n"
             "/sc_stats status    - 查看统计 + 定时推送开关状态\n"
         )
 
     def get_usage_simple(self) -> str:
-        return "/sc_stats [学号] — 学习统计（学时/科气值/参与项目，带学号查指定账号）"
+        return "/sc_stats — 学习统计（学时/科气值/参与项目）"

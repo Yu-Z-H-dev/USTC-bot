@@ -190,54 +190,45 @@ class CardAttitudeActionTest(unittest.IsolatedAsyncioTestCase):
         await sc._card_set_attitude("a1", "活动", SKIP)
         self.assertEqual((await self.store.get("a1")).user_verdict, SKIP)
 
-    async def test_want_does_not_enroll_when_not_full(self) -> None:
-        """点想去只写态度；未满员不自动报名，报名交给「去报名」。"""
-        with patch.object(sc, "_fetch_activity", AsyncMock(return_value=_act("a1"))), \
-                patch.object(sc, "_attempt_enroll", AsyncMock()) as attempt:
-            result = await sc._card_set_attitude("a1", "活动", WANT)
-
-        attempt.assert_not_called()
-        self.assertEqual((await self.store.get("a1")).user_verdict, WANT)
-        self.assertIn("去报名", result["toast"]["content"])
-
-    async def test_want_full_asks_vacancy_choice(self) -> None:
-        """满员时发选择卡，不自动报名也不自动入队。"""
-        activity = _act("a1")
-        activity.data["applyNum"] = 100
-        bot = MagicMock()
-        bot.send_card = AsyncMock(return_value=True)
-        with patch.object(sc, "_fetch_activity", AsyncMock(return_value=activity)), \
+    async def test_want_only_records_attitude(self) -> None:
+        bot = MagicMock(send_card=AsyncMock())
+        with patch.object(sc, "_fetch_activity", AsyncMock()) as fetch, \
                 patch.object(sc, "_attempt_enroll", AsyncMock()) as attempt, \
                 patch.object(sc, "_bot", bot):
             result = await sc._card_set_attitude("a1", "活动", WANT)
-
-        attempt.assert_not_called()
+        fetch.assert_not_awaited()
+        attempt.assert_not_awaited()
+        bot.send_card.assert_not_awaited()
         self.assertEqual((await self.store.get("a1")).user_verdict, WANT)
-        bot.send_card.assert_awaited_once()
-        card = bot.send_card.await_args.args[0]
-        actions = [b["value"]["action"] for el in card["elements"] for b in el.get("actions", [])]
-        self.assertEqual(actions, ["sc_want_queue", "sc_want_decline"])
-        self.assertIn("满", result["toast"]["content"])
+        self.assertIn("去报名", result["toast"]["content"])
 
-    async def test_want_queue_choice_adds_queue_only_after_confirm(self) -> None:
+    async def test_full_join_only_offers_choice_then_explicitly_enables_auto(self) -> None:
         activity = _act("a1")
         activity.data["applyNum"] = 100
-        queue = MagicMock()
-        queue.add = AsyncMock()
-        with patch.object(sc, "_fetch_activity", AsyncMock(return_value=activity)), \
+        bot = MagicMock(send_card=AsyncMock(return_value=True), send_text=AsyncMock())
+        queue = MagicMock(add=AsyncMock(), remove=AsyncMock())
+        with patch.object(sc, "_auth", object()), patch.object(sc, "_bot", bot), \
+                patch.object(sc, "_fetch_activity", AsyncMock(return_value=activity)), \
+                patch.object(sc, "_find_conflict_for", AsyncMock(return_value=None)), \
                 patch.object(sc, "_ensure_enroll_queue", return_value=queue):
-            result = await sc._card_want_queue("a1", "活动")
+            result = await sc._card_join("a1", "活动", "owner")
+            queue.add.assert_not_awaited()
+            self.assertIsNone(await self.store.get("a1"))
+            card = bot.send_card.await_args.args[0]
+            actions = [b["value"] for el in card["elements"] for b in el.get("actions", [])]
+            self.assertEqual([a["action"] for a in actions], ["sc_want_remind", "sc_want_queue", "sc_want_decline"])
+            for payload, operator in ((actions[1], "intruder"), ({**actions[1], "activity_id": "other"}, "owner"),
+                                      ({**actions[1], "ticket": ""}, "owner")):
+                denied = await sc._on_sc_card_action(payload, "card", operator)
+                self.assertEqual(denied["toast"]["type"], "error")
+            queue.add.assert_not_awaited()
+            accepted = await sc._on_sc_card_action(actions[1], "card", "owner")
+            again = await sc._on_sc_card_action(actions[1], "card", "owner")
+            queue.add.assert_awaited_once_with("a1", mode="auto", owner="", activity_name="活动")
+        self.assertIn("满", result["toast"]["content"])
+        self.assertIn("已授权", accepted["toast"]["content"])
+        self.assertEqual(again["toast"]["type"], "error")
 
-        queue.add.assert_awaited_once()
-        self.assertIn("补位", result["toast"]["content"])
-
-    async def test_want_decline_removes_queue(self) -> None:
-        queue = MagicMock()
-        queue.remove = AsyncMock()
-        with patch.object(sc, "_ensure_enroll_queue", return_value=queue):
-            result = await sc._card_want_decline("a1", "活动")
-        queue.remove.assert_awaited_once_with("a1")
-        self.assertIn("只标记想去", result["toast"]["content"])
 
     async def test_join_does_not_write_attitude(self) -> None:
         """「去报名」只报名，不该顺手打上「想去」。"""
@@ -276,7 +267,7 @@ class CardAttitudeActionTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(sc, "_bot", _Bot()), \
                 patch.object(sc, "_fetch_activity", AsyncMock(return_value=_act("a1"))), \
                 patch.object(sc, "_attempt_enroll", AsyncMock(return_value=outcome)), \
-                patch.object(sc, "_send_schedule_confirm_card", AsyncMock()) as card:
+                patch.object(sc, "_send_schedule_confirm_card", AsyncMock(return_value=True)) as card:
             result = await sc._card_join("a1", "活动")
 
         card.assert_awaited_once()
@@ -295,13 +286,71 @@ class ScheduleConfirmTest(unittest.IsolatedAsyncioTestCase):
                 seen["confirm"] = confirm_schedule
                 return EnrollOutcome(EnrollStatus.OK, "活动", "✅ 已报名")
 
-        with patch.object(sc, "_fetch_activity", AsyncMock(return_value=_act("a1"))), \
+        act = _act("a1")
+        with patch.object(sc, "_auth", object()), patch.object(sc, "_bot", object()), \
+                patch.object(sc, "_fetch_activity", AsyncMock(return_value=act)), \
                 patch.object(sc, "_after_enroll_success", AsyncMock()), \
                 patch.object(sc, "_build_enroll_service", return_value=_Service()):
-            result = await sc._card_confirm_schedule("a1", "活动")
+            token = sc._issue_confirmation("schedule", act, "owner")
+            result = await sc._on_sc_card_action(
+                {"action": "sc_confirm_schedule", "activity_id": "a1", "ticket": token}, "card", "owner",
+            )
 
         self.assertTrue(seen["confirm"], "确认卡片必须带 confirm_schedule=True")
         self.assertIn("报名成功", result["toast"]["content"])
+
+
+class TextConfirmationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_join_does_not_follow_replaced_displayed_list(self) -> None:
+        with patch.object(sc, "_auth", object()), patch.object(sc, "_bot", object()), \
+                patch.object(sc, "_displayed_activities", [_act("a1", "第一项")]), \
+                patch.object(sc, "_card_join", AsyncMock(return_value={"toast": {"content": "ok"}})) as join:
+            preview = await sc.ScJoinHandler().handle(["1"])
+            self.assertIn("第一项", preview)
+            token = preview.split("/sc_confirm_join ", 1)[1].split("（", 1)[0]
+            sc._displayed_activities = [_act("a2", "另一项")]
+            self.assertIn("失效", await sc.ScConfirmJoinHandler().handle(["1"]))
+            self.assertIn("失效", await sc.ScCancelHandler().handle(["confirm", token]))
+            self.assertEqual(await sc.ScConfirmJoinHandler().handle([token]), "ok")
+            self.assertIn("失效", await sc.ScConfirmJoinHandler().handle([token]))
+            join.assert_awaited_once_with("a1", "第一项")
+
+    async def test_expiration_and_account_change_stop_confirmation(self) -> None:
+        activity = _act("a1")
+        with patch.object(sc, "_auth", object()), patch.object(sc, "_bot", object()), \
+                patch.object(sc, "_account_owner", return_value="account-one") as owner, \
+                patch.object(sc.time, "monotonic", return_value=100) as clock, \
+                patch.object(sc, "_card_join", AsyncMock()) as join:
+            token = sc._issue_confirmation("join", activity)
+            owner.return_value = "account-two"
+            self.assertIn("失效", await sc.ScConfirmJoinHandler().handle([token]))
+            owner.return_value = "account-one"
+            clock.return_value = 400
+            self.assertIn("失效", await sc.ScConfirmJoinHandler().handle([token]))
+            join.assert_not_awaited()
+
+    def test_confirmation_is_not_logged(self) -> None:
+        from src.bot.client import _mask_message_text
+
+        for form in ("/sc_confirm_join secret", "/sc confirm_join secret", "/sc_cancel confirm secret"):
+            self.assertNotIn("secret", _mask_message_text(form))
+
+    async def test_queue_remove_clears_pending_tracking_confirmation(self) -> None:
+        from modules.secondclass.enroll_queue import AUTO, EnrollQueueStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = EnrollQueueStore(Path(tmp) / "queue.db")
+            await queue.add("a1", mode=AUTO, activity_name="活动")
+            with patch.object(sc, "_ensure_enroll_queue", return_value=queue):
+                token = sc._issue_confirmation("vacancy", _act("a1"), "owner")
+                handler = sc.ScQueueHandler()
+                self.assertIn("自动候补", await handler.handle([]))
+                self.assertIn("已停止", await handler.handle(["remove", "a1"]))
+                result = await sc._on_sc_card_action(
+                    {"action": "sc_want_queue", "activity_id": "a1", "ticket": token}, "card", "owner",
+                )
+                self.assertEqual(result["toast"]["type"], "error")
+                self.assertIsNone(await queue.get("a1"))
 
 
 class PreferenceHandlerTest(unittest.IsolatedAsyncioTestCase):

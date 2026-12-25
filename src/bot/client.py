@@ -78,10 +78,16 @@ def _student_id_re():
 
 
 def _mask_message_text(text: str, limit: int = 50) -> str:
-    """命令本身原样显示；形如「学号 密码」的相邻参数对整体脱敏。"""
+    """从消息日志中隐藏报名确认码及旧式凭据参数。"""
     parts = text.strip().split()
     if not parts:
         return ""
+    cmd = parts[0].lower().lstrip("/").rsplit(":", 1)[-1]
+    if cmd in ("sc_confirm_join", "sc_cancel") or (
+        cmd == "sc" and len(parts) > 1 and parts[1].lower() in ("confirm_join", "cancel")
+    ):
+        prefix = " ".join(parts[:2] if cmd == "sc" else parts[:1])
+        return f"{prefix} [参数已隐藏]"[:limit]
     out = [parts[0]]
     i = 1
     while i < len(parts):

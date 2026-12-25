@@ -423,8 +423,13 @@ class ActivityCardBuilder:
         }
 
 
-def build_vacancy_choice_card(activity: SecondClass, progress: str) -> dict:
-    """「想去」但活动已满时，让用户自己决定是否等空位自动报名。"""
+def build_vacancy_choice_card(activity: SecondClass, message: str, ticket: str) -> dict:
+    """报名遇满时，展示独立的跟踪授权。"""
+    choices = (
+        ("sc_want_remind", "只提醒我", "default"),
+        ("sc_want_queue", "有空位帮我报名", "primary"),
+        ("sc_want_decline", "不跟踪", "default"),
+    )
     return {
         "config": {"wide_screen_mode": True},
         "header": {
@@ -438,8 +443,8 @@ def build_vacancy_choice_card(activity: SecondClass, progress: str) -> dict:
                     "tag": "lark_md",
                     "content": (
                         f"**{activity.name}**\n"
-                        f"当前报名已满（{progress}）。\n"
-                        "出现空位时，需要我自动帮你报名吗？"
+                        f"{message}\n"
+                        "请选择跟踪方式（5 分钟内有效）；未选择不会启用新的跟踪。"
                     ),
                 },
             },
@@ -448,24 +453,16 @@ def build_vacancy_choice_card(activity: SecondClass, progress: str) -> dict:
                 "actions": [
                     {
                         "tag": "button",
-                        "text": {"tag": "plain_text", "content": "是，有空位帮我报名"},
-                        "type": "primary",
+                        "text": {"tag": "plain_text", "content": label},
+                        "type": style,
                         "value": {
-                            "action": "sc_want_queue",
+                            "action": action,
                             "activity_id": activity.id,
                             "activity_name": activity.name,
+                            "ticket": ticket,
                         },
-                    },
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "不用，只标记想去"},
-                        "type": "default",
-                        "value": {
-                            "action": "sc_want_decline",
-                            "activity_id": activity.id,
-                            "activity_name": activity.name,
-                        },
-                    },
+                    }
+                    for action, label, style in choices
                 ],
             },
         ],
@@ -479,6 +476,8 @@ def _build_simple_notification_card(
     activity_id: str,
     action_label: str = "📝 立即报名",
     action_type: str = "sc_join",
+    *,
+    ticket: str = "",
 ) -> dict:
     """构建简单的通知卡片（空位提醒 / 系列新活动提醒）。
 
@@ -514,6 +513,7 @@ def _build_simple_notification_card(
                             "action": action_type,
                             "activity_id": activity_id,
                             "activity_name": activity_name,
+                            **({"ticket": ticket} if ticket else {}),
                         },
                     }
                 ],

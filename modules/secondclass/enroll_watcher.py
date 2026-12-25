@@ -1,11 +1,11 @@
-"""补位轮询器 —— 每 5 分钟检查「已同意等空位」的活动是否出现空位。
+"""仅处理用户明确授权的空位提醒或自动候补。
 
 规格见 docs/secondclass_behavior_spec.md §7。
 
 与旧空位监测的区别：
-  - 只处理用户明确同意进入补位队列的活动（点「想去」时满员选择等空位，或手动报名时发现满员）；
+  - 只处理当前账号明确选择的活动；没有授权标记的旧记录不执行；
   - 状态落库（`enroll_queue`），重启不丢；
-  - 出现空位时**尝试自动报名**，而不是只发提醒；
+  - 出现空位后按所选模式处理：只提醒，或尝试自动报名；
   - 目标是活动的 `apply_time.end`，到点即停止；
   - 同一原因只提醒一次（`mark_notified` 去重）。
 
@@ -18,19 +18,23 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Awaitable, Callable, Optional
+from typing import AsyncContextManager, Awaitable, Callable, Optional
 
 from pyustc.young import SecondClass
 
 from src.utils.logger import get_logger
 
 from .enroll_queue import (
+    AUTO,
     CONFIRMED,
     DEAD,
     EXPIRED,
+    REMIND,
     WAITING,
     EnrollQueueStore,
+    QueueItem,
 )
 from .enroll_service import EnrollStatus, EnrollmentService, is_full
 
@@ -44,7 +48,13 @@ DEFAULT_INTERVAL = 300  # 5 分钟
 MISSING_TOLERANCE = 3
 
 FetchActivity = Callable[[str], Awaitable[Optional[SecondClass]]]
-Notify = Callable[[str], Awaitable[None]]
+Notify = Callable[[str], Awaitable[bool | None]]
+ActivityLock = Callable[[str], AsyncContextManager[bool]]
+
+
+@asynccontextmanager
+async def _unlocked(_activity_id: str):
+    yield True
 
 
 class EnrollWatcher:
@@ -60,6 +70,10 @@ class EnrollWatcher:
         interval: int = DEFAULT_INTERVAL,
         now_fn: Callable[[], datetime] = datetime.now,
         missing_tolerance: int = MISSING_TOLERANCE,
+        owner: str = "",
+        activity_lock: ActivityLock = _unlocked,
+        on_success: Callable[[SecondClass], Awaitable[None]] | None = None,
+        on_schedule_conflict: Callable[[SecondClass, str], Awaitable[bool]] | None = None,
     ):
         self._queue = queue
         self._fetch = fetch_activity
@@ -71,6 +85,10 @@ class EnrollWatcher:
         self._missing_tolerance = max(1, int(missing_tolerance))
         # 连续拉取失败计数：activity_id -> 次数。成功拉到就清零。
         self._missing: dict[str, int] = {}
+        self._owner = owner
+        self._activity_lock = activity_lock
+        self._on_success = on_success
+        self._on_schedule_conflict = on_schedule_conflict
 
     @property
     def is_running(self) -> bool:
@@ -108,8 +126,18 @@ class EnrollWatcher:
         messages: list[str] = []
 
         for item in await self._queue.list_waiting():
+            if item.owner != self._owner or item.mode not in (AUTO, REMIND):
+                continue
             try:
-                message = await self._check_one(item.activity_id, now)
+                async with self._activity_lock(item.activity_id) as acquired:
+                    if not acquired:
+                        continue
+                    # 授权可能在读取列表后撤销或改成只提醒，持锁后以最新记录为准。
+                    current = await self._queue.get(item.activity_id)
+                    if (not current or current.state != WAITING or current.owner != self._owner
+                            or current.mode not in (AUTO, REMIND)):
+                        continue
+                    message = await self._check_one(current, now)
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 — 单个活动失败不影响其他
@@ -125,7 +153,8 @@ class EnrollWatcher:
                 logger.warning(f"补位消息发送失败: {e}")
         return messages
 
-    async def _check_one(self, activity_id: str, now: datetime) -> Optional[str]:
+    async def _check_one(self, item: QueueItem, now: datetime) -> Optional[str]:
+        activity_id = item.activity_id
         activity = await self._fetch(activity_id)
         if activity is None:
             # 单次拉取失败不代表活动没了：接口超时、网络抖动都会返回 None。
@@ -169,17 +198,34 @@ class EnrollWatcher:
         if is_full(activity):
             return None
 
+        if item.mode == REMIND:
+            text = f"🎯《{name}》出现空位，未自动报名；请到活动页确认。"
+            if await self._notify(text) is not False:
+                await self._queue.update_state(activity_id, CONFIRMED, "reminded")
+            return None
+
         # 出现空位 → 尝试报名
         outcome = await self._service.attempt(activity)
         await self._queue.record_try(activity_id)
 
         if outcome.ok:
             await self._queue.update_state(activity_id, CONFIRMED, "enrolled")
+            if self._on_success is not None:
+                try:
+                    await self._on_success(activity)
+                    return None
+                except Exception as e:
+                    logger.warning(f"自动报名成功后的收尾失败: {e}")
             return f"🎉《{name}》出现空位，已自动报名成功"
 
         if outcome.is_full:
             # 刚好被别人抢走了，下轮继续
             return None
+
+        if outcome.status is EnrollStatus.NETWORK_ERROR:
+            # 请求可能已经被服务端受理，不能把未知结果当成未报名而连续重发。
+            await self._queue.update_state(activity_id, DEAD, "result_unknown")
+            return f"⚠️《{name}》自动报名结果未能确认，已停止自动尝试。请先核对官方报名记录。"
 
         if outcome.status is EnrollStatus.CONFLICT and outcome.conflict is not None:
             key = f"conflict:{outcome.conflict.activity_id}"
@@ -191,11 +237,15 @@ class EnrollWatcher:
             return None
 
         if outcome.status is EnrollStatus.SCHEDULE_CONFLICT:
+            if self._on_schedule_conflict is not None:
+                if item.notice_key != "schedule" and await self._on_schedule_conflict(activity, outcome.detail):
+                    await self._queue.mark_notified(activity_id, "schedule")
+                return None
             if await self._queue.mark_notified(activity_id, "schedule"):
                 return outcome.message
             return None
 
-        # 其他失败（需签署 / 接口异常 / 服务端拒绝）：同类只提醒一次，继续等
+        # 其他失败（需签署 / 服务端拒绝）：同类只提醒一次，继续等
         key = f"error:{outcome.status.value}"
         if await self._queue.mark_notified(activity_id, key):
             return outcome.message

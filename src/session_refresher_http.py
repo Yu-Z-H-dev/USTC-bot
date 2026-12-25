@@ -95,7 +95,7 @@ async def _login_cas_by_pwd(credentials: tuple[str, str]) -> CASClient:
 async def _build_cas(credentials: tuple[str, str]) -> CASClient:
     """TGC 恢复优先，账密兜底。"""
     if _TGC_FILE.exists() and not _tgc_owned_by(credentials[0]):
-        logger.warning("TGC 缓存属于其他账号，改为账密登录")
+        logger.warning("TGC 缓存与当前账号不匹配，改为账密登录")
     elif _TGC_FILE.exists():
         try:
             return await _open_cas_by_tgc()

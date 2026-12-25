@@ -80,6 +80,22 @@ def is_same_day(start: datetime, end: datetime) -> bool:
     return start.date() == end.date()
 
 
+def occupancy_from_enrollment(activity: SecondClass, now: datetime) -> Occupied | None:
+    """Build an occupancy for a confirmed write using the same scope as the snapshot."""
+    if str(activity.data.get("itemCategory")) == "1" or str(activity.data.get("form")) == "1":
+        return None
+    try:
+        hold = activity.hold_time
+    except (KeyError, TypeError, ValueError):
+        return None
+    if hold is None or hold.start is None:
+        return None
+    start, end = hold.start, hold.end or hold.start
+    if not is_same_day(start, end) or end < now - ENDED_GRACE:
+        return None
+    return Occupied(activity.id, activity.name or activity.id, start, end)
+
+
 def load_occupancy(
     db_path: Path,
     want_ids: Iterable[str] = (),

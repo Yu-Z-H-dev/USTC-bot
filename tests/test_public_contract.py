@@ -29,7 +29,7 @@ def test_public_account_book_is_single_account():
     from src import accounts
 
     _, _, err = accounts.split_account_arg(["PB00000031"])
-    assert err and "仅支持默认账号" in err
+    assert err and "不支持该参数" in err
 
 
 def test_secondclass_registration(monkeypatch):
@@ -46,11 +46,11 @@ def test_secondclass_registration(monkeypatch):
     sc.health.spawn.assert_not_called()
     assert set(ctx.registry.list_commands()) == {
         "sc_refresh", "sc_scan", "sc_check", "sc_valid", "sc_search", "sc_info",
-        "sc_join", "sc_confirm_join", "sc_cancel", "sc_ignore", "sc_interested",
+        "sc_join", "sc_confirm_join", "sc_cancel", "sc_queue", "sc_ignore", "sc_interested",
         "sc_preference", "sc_sign", "sc_stats",
     }
     assert set(actions) == {
-        "sc_want", "sc_maybe", "sc_skip", "sc_want_queue", "sc_want_decline",
+        "sc_want", "sc_maybe", "sc_skip", "sc_want_queue", "sc_want_remind", "sc_want_decline",
         "sc_confirm_schedule", "sc_ignore",
         "sc_interested", "sc_join", "sc_cancel", "sc_children", "sc_check_start", "sc_check_stop",
     }

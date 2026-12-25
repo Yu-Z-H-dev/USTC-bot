@@ -6,9 +6,10 @@
   /sc_check [深度] [推送] [对比差异]        — 更新数据库并检查差异
   /sc_valid [all] [rescan] [refresh]          — 查看可报名的活动
   /sc_search <关键词>                       — 搜索活动
-  /sc_info [结项] [即将结项] [异常]         — 查看已报名活动
-  /sc_join <序号>                            — 报名
-  /sc_cancel <序号>                          — 取消报名
+  /sc_info                                   — 查看已报名活动
+  /sc_join <序号>                            — 预览报名，按提示确认
+  /sc_cancel <序号>                          — 预览取消报名，按提示确认
+  /sc_queue [list|remove <活动ID>]            — 查看或停止空位跟踪
   /sc_ignore <序号|all|AI>                    — 标记不感兴趣
   /sc_interested <ai|db|time> <序号> — 恢复被筛选的活动
   /sc_preference [感兴趣|不感兴趣]           — 查看偏好与活动库的交集
@@ -26,9 +27,11 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import time
 import traceback
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -52,8 +55,8 @@ from .ai_filter import build_ai_filter
 from .card_builder import ActivityCardBuilder, ActivityListRequest, CardButtonConfig, CardDisplayConfig
 from .filters import ActivityFilterPipeline, FilterContext, TimeFilter
 from .attitude import MAYBE, SKIP, WANT, VERDICT_LABELS
-from .conflict import find_conflict, load_occupancy_async
-from .enroll_queue import EnrollQueueStore
+from .conflict import ENDED_GRACE, Occupied, find_conflict, load_occupancy_async, occupancy_from_enrollment
+from .enroll_queue import AUTO, REMIND, WAITING, EnrollQueueStore
 from .enroll_service import EnrollStatus, EnrollmentService, is_full
 from .enroll_watcher import EnrollWatcher
 from .models import FilteredActivity
@@ -62,7 +65,7 @@ from .preferences import UserPreferenceManager, load_time_filter_config
 from . import my_hours as sc_my_hours
 from .scanner import ScanCoordinator, SecondClassScanner
 from .vacancy_monitor import VacancyMonitor
-from .view import format_change_value, get_apply_progress
+from .view import format_change_value
 from . import sign as sc_sign
 from . import stats as sc_stats
 from . import reminder as sc_reminder
@@ -82,9 +85,108 @@ _card_builder = ActivityCardBuilder()
 _card_config = CardDisplayConfig()
 _scanning = False  # 标记是否正在扫描/generating活动列表
 _join_locks: dict[str, asyncio.Lock] = {}
-_cancel_locks: dict[str, asyncio.Lock] = {}
 _enroll_queue: EnrollQueueStore | None = None
 _enroll_watcher: EnrollWatcher | None = None
+_CONFIRM_TTL = 300
+_CONFIRM_LIMIT = 256
+
+
+@dataclass(frozen=True)
+class _Confirmation:
+    kind: str
+    activity_id: str
+    activity_name: str
+    owner: str
+    operator: str
+    expires: float
+
+
+_confirmations: dict[str, _Confirmation] = {}
+
+
+def _account_owner() -> str:
+    return getattr(_auth, "username", "") or ""
+
+
+@dataclass
+class _EnrollmentGate:
+    lock: asyncio.Lock
+    users: int = 0
+
+
+_account_gates: dict[str, _EnrollmentGate] = {}
+_confirmed_occupancy: dict[str, dict[str, Occupied]] = {}
+
+
+@asynccontextmanager
+async def _account_write_gate(owner: str):
+    """Serialize enrollment mutations for one account inside this Bot process."""
+    gate = _account_gates.get(owner)
+    if gate is None:
+        gate = _account_gates[owner] = _EnrollmentGate(asyncio.Lock())
+    gate.users += 1
+    try:
+        async with gate.lock:
+            yield
+    finally:
+        gate.users -= 1
+        if not gate.users:
+            del _account_gates[owner]
+
+
+@asynccontextmanager
+async def _lock_enrollment_activity(activity_id: str):
+    """Do not hold the item's revocation lock while waiting for another activity."""
+    owner = _account_owner()
+    async with _account_write_gate(owner):
+        if owner != _account_owner():
+            yield False
+            return
+        async with _per_activity_lock(_join_locks, activity_id) as acquired:
+            yield acquired
+
+
+def _issue_confirmation(kind: str, activity: SecondClass, operator: str = "") -> str:
+    now = time.monotonic()
+    for token, record in list(_confirmations.items()):
+        if record.expires <= now:
+            del _confirmations[token]
+    if len(_confirmations) >= _CONFIRM_LIMIT:
+        del _confirmations[next(iter(_confirmations))]
+    token = secrets.token_urlsafe(12)
+    _confirmations[token] = _Confirmation(
+        kind, activity.id, activity.name or activity.id, _account_owner(), operator, now + _CONFIRM_TTL,
+    )
+    return token
+
+
+def _take_confirmation(
+    token: str, kind: str, operator: str = "", activity_id: str = "",
+) -> _Confirmation | None:
+    if not isinstance(token, str):
+        return None
+    record = _confirmations.get(token)
+    if record is None:
+        return None
+    if record.expires <= time.monotonic():
+        del _confirmations[token]
+        return None
+    if (record.kind != kind or record.owner != _account_owner()
+            or (record.operator and record.operator != operator)
+            or (activity_id and record.activity_id != activity_id)):
+        return None
+    return _confirmations.pop(token)
+
+
+def _invalidate_tracking_choices(activity_id: str, *, include_schedule: bool = False) -> None:
+    kinds = {"vacancy", "schedule"} if include_schedule else {"vacancy"}
+    for token, record in list(_confirmations.items()):
+        if record.activity_id == activity_id and record.kind in kinds:
+            del _confirmations[token]
+
+
+def _expired_confirmation() -> dict:
+    return {"toast": {"type": "error", "content": "确认已失效或已使用，请重新发起操作"}}
 
 
 @asynccontextmanager
@@ -886,11 +988,23 @@ async def _find_conflict_for(activity: SecondClass):
 
     “想去”只是兴趣态度，不绑定报名，也不占位；否则会把其他本可报名的活动挡回去。
     """
+    owner = _account_owner()
+    local = _confirmed_occupancy.get(owner, {})
+    cutoff = datetime.now() - ENDED_GRACE
+    for activity_id, item in list(local.items()):
+        if item.end < cutoff:
+            del local[activity_id]
     latest = _get_latest_db()
-    if latest is None:
-        return None
-    occupied = await load_occupancy_async(latest)
-    return find_conflict(activity, occupied)
+    occupied = await load_occupancy_async(latest) if latest is not None else []
+    # A scan may publish an older snapshot; keep confirmed Bot writes visible.
+    return find_conflict(activity, [*local.values(), *(item for item in occupied if item.activity_id not in local)])
+
+
+def _record_confirmed_enrollment(owner: str, activity: SecondClass) -> None:
+    activity.data["booleanRegistration"] = 1
+    item = occupancy_from_enrollment(activity, datetime.now())
+    if item is not None:
+        _confirmed_occupancy.setdefault(owner, {})[activity.id] = item
 
 
 def _schedule_desc(activity: SecondClass) -> str | None:
@@ -909,33 +1023,24 @@ def _schedule_desc(activity: SecondClass) -> str | None:
 
 
 def _build_enroll_service(*, with_refresh: bool = False) -> EnrollmentService:
+    owner = _account_owner()
     return EnrollmentService(
         _auth,
         refresher=_fetch_activity if with_refresh else None,
         conflict_finder=_find_conflict_for,
         schedule_checker=_schedule_desc,
+        on_applied=lambda activity: _record_confirmed_enrollment(owner, activity),
     )
 
 
 async def _attempt_enroll(activity: SecondClass, *, confirm_schedule: bool = False):
-    """跑一次报名尝试；需要监控时写入补位队列。
-
-    所有报名入口（去报名 / 课表冲突确认卡片 / 补位轮询）都走这里，
-    保证规格 §5 的检查顺序只有一份实现。
-    """
-    service = _build_enroll_service()
-    outcome = await service.attempt(activity, confirm_schedule=confirm_schedule)
-    if outcome.should_monitor:
-        queue = _ensure_enroll_queue()
-        await queue.add(
-            activity.id,
-            reason=outcome.status.value,
-            conflict_id=outcome.conflict.activity_id if outcome.conflict else None,
-        )
-    return outcome
+    """只尝试本次报名，不修改跟踪队列。"""
+    return await _build_enroll_service().attempt(activity, confirm_schedule=confirm_schedule)
 
 
-async def _after_enroll_success(activity: SecondClass, operator_open_id: str = "") -> None:
+async def _after_enroll_success(
+    activity: SecondClass, operator_open_id: str = "", *, automatic: bool = False,
+) -> None:
     """报名成功后的收尾：快照标记、重叠重算、日历同步、成功消息。
 
     下一轮扫描也会补齐这些（applied 会从服务端拉回来、日历由
@@ -943,6 +1048,9 @@ async def _after_enroll_success(activity: SecondClass, operator_open_id: str = "
     用户马上发 /sc_info 才看得到，日历也不会漏建。
     """
     activity.data["booleanRegistration"] = 1
+    _invalidate_tracking_choices(activity.id, include_schedule=True)
+    if not automatic:
+        await _finish_manual_tracking(activity.id)
 
     try:
         from .db import SecondClassDB
@@ -980,12 +1088,21 @@ async def _after_enroll_success(activity: SecondClass, operator_open_id: str = "
         time_line = f"时间：{ht.start.strftime('%m-%d(%a) %H:%M')}~{end.strftime('%H:%M')}\n"
 
     if _bot:
-        await _bot.send_text(
-            f"报名成功\n\n"
-            f"活动：{activity.name}\n"
-            f"{time_line}"
-            f"{cal_msg}"
-        )
+        title = "出现空位，已自动报名成功" if automatic else "报名成功"
+        await _bot.send_text(f"{title}\n\n活动：{activity.name}\n{time_line}{cal_msg}")
+
+
+async def _finish_manual_tracking(activity_id: str) -> None:
+    """手动报名或取消后不应留候补任务在下一轮重新报名。"""
+    from .enroll_queue import CONFIRMED
+
+    try:
+        queue = _ensure_enroll_queue()
+        item = await queue.get(activity_id)
+        if item is not None and item.state == WAITING:
+            await queue.update_state(activity_id, CONFIRMED, "manual_operation")
+    except Exception as e:
+        logger.warning(f"结束空位跟踪失败: {e}")
 
 
 async def _handle_enroll_outcome(
@@ -1006,8 +1123,18 @@ async def _handle_enroll_outcome(
     # outcome.message 与卡片正文说的是同一件事（"与上课时段重叠…确认仍要报名？"），
     # 两条都发就是重复。
     if outcome.status is EnrollStatus.SCHEDULE_CONFLICT:
-        await _send_schedule_confirm_card(activity, outcome.detail)
-        return {"toast": {"type": "warning", "content": "与上课时段冲突，请在卡片上确认"}}
+        sent = await _send_schedule_confirm_card(activity, outcome.detail, operator_open_id)
+        content = "与上课时段冲突，请在卡片上确认" if sent else "与上课时段冲突，确认卡未送达，未报名"
+        if not sent and _bot:
+            await _bot.send_text(f"《{activity.name or activity.id}》：{content}")
+        return {"toast": {"type": "warning", "content": content}}
+
+    if outcome.is_full:
+        sent = await _send_vacancy_choice(activity, outcome.message, operator_open_id)
+        content = "名额已满，请选择跟踪方式" if sent else "名额已满，选择卡未送达；未更改跟踪设置"
+        if not sent and _bot:
+            await _bot.send_text(f"《{activity.name or activity.id}》：{content}")
+        return {"toast": {"type": "info", "content": content}}
 
     if _bot and outcome.message:
         try:
@@ -1015,8 +1142,6 @@ async def _handle_enroll_outcome(
         except Exception as e:
             logger.warning(f"发送报名结果失败: {e}")
 
-    if outcome.is_full:
-        return {"toast": {"type": "info", "content": "名额已满，已加入补位监控"}}
     if outcome.status is EnrollStatus.CONFLICT:
         return {"toast": {"type": "warning", "content": "时间冲突，未报名"}}
     if outcome.status is EnrollStatus.ALREADY:
@@ -1055,11 +1180,7 @@ async def _sync_legacy_ignore(activity_id: str, verdict: str) -> None:
 async def _card_set_attitude(
     activity_id: str, activity_name: str, verdict: str, operator_open_id: str = ""
 ) -> dict:
-    """卡片三档按钮：只写态度，不自动报名。
-
-    「想去」只影响态度与推荐；真实报名由「去报名」按钮单独触发。
-    若点「想去」时活动已满，则发一张选择卡，让用户决定是否等空位自动报名。
-    """
+    """只写态度和推荐偏好，不查询名额或更改报名/跟踪。"""
     pm = _ensure_preferences()
     await pm.initialize()
     await pm.attitude_store.set_user(activity_id, verdict)
@@ -1067,94 +1188,68 @@ async def _card_set_attitude(
     await _sync_legacy_ignore(activity_id, verdict)
     label = VERDICT_LABELS.get(verdict, verdict)
 
-    if verdict != WANT:
-        return {"toast": {"type": "success", "content": f"已标记为「{label}」"}}
+    suffix = "；如需报名请另点「去报名」" if verdict == WANT else ""
+    return {"toast": {"type": "success", "content": f"已标记为「{label}」{suffix}"}}
 
-    activity = await _fetch_activity(activity_id)
-    if activity is None:
-        return {"toast": {"type": "error", "content": "获取活动信息失败，请稍后重试"}}
 
-    if not is_full(activity):
-        return {"toast": {
-            "type": "success",
-            "content": "已标记为「想去」；如需报名请点「去报名」",
-        }}
+async def _send_confirmation_card(card: dict, token: str) -> bool:
+    try:
+        if _bot and await _bot.send_card(card):
+            return True
+    except Exception as e:
+        logger.warning(f"发送确认卡片失败: {e}")
+    _confirmations.pop(token, None)
+    return False
 
-    if not _bot:
-        return {"toast": {
-            "type": "info",
-            "content": "活动已满；请在卡片上选择是否等空位",
-        }}
+
+async def _send_vacancy_choice(activity: SecondClass, message: str, operator: str = "") -> bool:
     from .card_builder import build_vacancy_choice_card
-    try:
-        await _bot.send_card(build_vacancy_choice_card(
-            activity, get_apply_progress(activity)
-        ))
-    except Exception as e:  # noqa: BLE001 — 选择卡发不出去不影响态度
-        logger.warning(f"发送空位选择卡片失败: {e}")
-    return {"toast": {
-        "type": "info",
-        "content": "活动已满，请选择是否等空位自动报名",
-    }}
+
+    token = _issue_confirmation("vacancy", activity, operator)
+    return await _send_confirmation_card(build_vacancy_choice_card(activity, message, token), token)
 
 
-async def _card_want_queue(activity_id: str, activity_name: str) -> dict:
-    """用户选择：活动满员时，有空位自动报名。"""
-    activity = await _fetch_activity(activity_id)
-    if activity is None:
-        return {"toast": {"type": "error", "content": "获取活动信息失败"}}
-    if not is_full(activity):
-        return {"toast": {
-            "type": "info",
-            "content": "当前已不满了，可直接点「去报名」报名",
-        }}
-    try:
-        await _ensure_enroll_queue().add(activity_id, reason="full")
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"加入补位队列失败 {activity_id}: {e}")
-        return {"toast": {"type": "error", "content": "加入补位监控失败，请稍后重试"}}
-    return {"toast": {
-        "type": "success",
-        "content": "已加入补位监控，有空位会自动报名",
-    }}
+async def _set_vacancy_choice(record: _Confirmation, mode: str) -> dict:
+    async with _per_activity_lock(_join_locks, record.activity_id) as acquired:
+        if not acquired:
+            return {"toast": {"type": "info", "content": "操作正在处理中，设置未更改，请稍后重试"}}
+        queue = _ensure_enroll_queue()
+        if mode == "off":
+            await queue.remove(record.activity_id)
+            text = "已停止空位跟踪，不影响「想去」标记或已有报名"
+        else:
+            # 票据证明用户确实见过满员结果；授权后由轮询读取最新状态。
+            await queue.add(record.activity_id, mode=mode, owner=record.owner,
+                            activity_name=record.activity_name)
+            text = "有空位时只提醒，不会自动报名" if mode == REMIND else "已授权自动候补，有空位时将尝试报名"
+        _invalidate_tracking_choices(record.activity_id, include_schedule=mode != AUTO)
+    if _bot:
+        await _bot.send_text(f"《{record.activity_name}》：{text}")
+    return {"toast": {"type": "success", "content": text}}
 
 
-async def _card_want_decline(activity_id: str, activity_name: str) -> dict:
-    """用户选择：只标记想去，不等空位。"""
-    try:
-        await _ensure_enroll_queue().remove(activity_id)
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"移除补位队列失败 {activity_id}: {e}")
-    return {"toast": {"type": "success", "content": "只标记想去，不监控空位"}}
-
-
-async def _send_schedule_confirm_card(activity: SecondClass, schedule_desc: str) -> None:
-    """课表冲突不是硬阻断：发一张带「确认报名」按钮的卡片让用户自己决定。"""
-    if not _bot:
-        return
+async def _send_schedule_confirm_card(
+    activity: SecondClass, schedule_desc: str, operator: str = "",
+) -> bool:
+    """课表冲突可以明确确认；已报名活动冲突仍不可覆盖。"""
     from .card_builder import _build_simple_notification_card
+
+    token = _issue_confirmation("schedule", activity, operator)
     card = _build_simple_notification_card(
         "⚠️ 与上课时段冲突",
         activity.name or activity.id,
         f"该活动与你的上课时段重叠（{schedule_desc or '已知时段'}）。\n"
-        "确认仍要报名吗？确认后将按正常流程提交，服务端若拒绝会原样返回。",
+        "确认仍要报名吗？确认后会重新检查活动状态（5 分钟内有效）。",
         activity.id,
         action_label="确认报名",
         action_type="sc_confirm_schedule",
+        ticket=token,
     )
-    try:
-        await _bot.send_card(card)
-    except Exception as e:
-        logger.warning(f"发送课表确认卡片失败: {e}")
+    return await _send_confirmation_card(card, token)
 
 
-async def _card_confirm_schedule(activity_id: str, activity_name: str) -> dict:
-    """用户在课表冲突卡片上点了「确认报名」。"""
-    activity = await _fetch_activity(activity_id)
-    if activity is None:
-        return {"toast": {"type": "error", "content": "获取活动信息失败"}}
-    outcome = await _attempt_enroll(activity, confirm_schedule=True)
-    return await _handle_enroll_outcome(activity, outcome)
+async def _card_confirm_schedule(record: _Confirmation, operator: str) -> dict:
+    return await _card_join(record.activity_id, record.activity_name, operator, confirm_schedule=True)
 
 
 async def _filter_hidden_by_attitude(
@@ -1192,9 +1287,8 @@ async def _filter_hidden_by_attitude(
     return out
 
 
-async def _notify_user(text: str) -> None:
-    if _bot:
-        await _bot.send_text(text)
+async def _notify_user(text: str) -> bool:
+    return bool(_bot and await _bot.send_text(text))
 
 
 def _ensure_watcher() -> EnrollWatcher:
@@ -1205,6 +1299,10 @@ def _ensure_watcher() -> EnrollWatcher:
             _fetch_activity,
             _build_enroll_service(),
             _notify_user,
+            owner=_account_owner(),
+            activity_lock=_lock_enrollment_activity,
+            on_success=lambda activity: _after_enroll_success(activity, automatic=True),
+            on_schedule_conflict=_send_schedule_confirm_card,
         )
     return _enroll_watcher
 
@@ -1228,15 +1326,20 @@ async def _on_sc_card_action(action_value: dict, open_message_id: str, operator_
     elif action == "sc_cancel":
         return await _card_cancel(activity_id, activity_name, operator_open_id)
     elif action == "sc_confirm_schedule":
-        return await _card_confirm_schedule(activity_id, activity_name)
+        record = _take_confirmation(action_value.get("ticket", ""), "schedule", operator_open_id, activity_id)
+        if record is None:
+            return _expired_confirmation()
+        return await _card_confirm_schedule(record, operator_open_id)
     elif action in ("sc_want", "sc_maybe", "sc_skip"):
         return await _card_set_attitude(
             activity_id, activity_name, action[3:], operator_open_id
         )
-    elif action == "sc_want_queue":
-        return await _card_want_queue(activity_id, activity_name)
-    elif action == "sc_want_decline":
-        return await _card_want_decline(activity_id, activity_name)
+    elif action in ("sc_want_queue", "sc_want_remind", "sc_want_decline"):
+        record = _take_confirmation(action_value.get("ticket", ""), "vacancy", operator_open_id, activity_id)
+        if record is None:
+            return _expired_confirmation()
+        mode = {"sc_want_queue": AUTO, "sc_want_remind": REMIND, "sc_want_decline": "off"}[action]
+        return await _set_vacancy_choice(record, mode)
     elif action == "sc_children":
         return await _card_children(activity_id, activity_name)
     elif action == "sc_check_start":
@@ -1319,14 +1422,11 @@ async def _get_activity_meta_from_db(activity_id: str) -> dict[str, str] | None:
     return _extract_activity_meta(activities[0])
 
 
-async def _card_join(activity_id: str, activity_name: str, operator_open_id: str = "") -> dict:
-    """卡片「去报名」按钮：只报名，不改态度。
-
-    和「想去」共用 :func:`_attempt_enroll`（规格 §5 的检查顺序、名额满进
-    补位队列、时间冲突拦截、课表冲突确认卡片），区别只在于不写 attitude——
-    报名了不代表想去，反过来也不该为了报名被迫打标。
-    """
-    async with _per_activity_lock(_join_locks, activity_id) as acquired:
+async def _card_join(
+    activity_id: str, activity_name: str, operator_open_id: str = "", *, confirm_schedule: bool = False,
+) -> dict:
+    """手动报名入口：只尝试一次，不改态度，也不自动入队。"""
+    async with _lock_enrollment_activity(activity_id) as acquired:
         if not acquired:
             return {"toast": {"type": "info", "content": "正在处理中，请勿重复点击"}}
         if not _auth or not _bot:
@@ -1336,12 +1436,12 @@ async def _card_join(activity_id: str, activity_name: str, operator_open_id: str
         if activity is None:
             return {"toast": {"type": "error", "content": "获取活动信息失败"}}
 
-        outcome = await _attempt_enroll(activity)
+        outcome = await _attempt_enroll(activity, confirm_schedule=confirm_schedule)
         return await _handle_enroll_outcome(activity, outcome, operator_open_id)
 
 
 async def _card_cancel(activity_id: str, activity_name: str, operator_open_id: str = "") -> dict:
-    async with _per_activity_lock(_cancel_locks, activity_id) as acquired:
+    async with _lock_enrollment_activity(activity_id) as acquired:
         if not acquired:
             return {"toast": {"type": "info", "content": "正在处理中，请勿重复点击"}}
         if not _auth or not _bot:
@@ -1355,6 +1455,9 @@ async def _card_cancel(activity_id: str, activity_name: str, operator_open_id: s
                 await ys.__aexit__(None, None, None)
             if not result:
                 return {"toast": {"type": "error", "content": "取消报名失败"}}
+            _confirmed_occupancy.get(_account_owner(), {}).pop(activity_id, None)
+            _invalidate_tracking_choices(activity_id, include_schedule=True)
+            await _finish_manual_tracking(activity_id)
             from .db import SecondClassDB
             latest = _get_latest_db()
             if latest:
@@ -1991,181 +2094,123 @@ class ScInfoHandler(CommandHandler):
     def get_usage_simple(self) -> str:
         return "/sc_info  - 查看已报名活动（按状态分段，含学时结论）"
 
+def _displayed_activity(value: str) -> SecondClass | None:
+    if not value.isdecimal():
+        return None
+    try:
+        index = int(value)
+    except ValueError:
+        return None
+    activities, _ = _get_displayed()
+    return activities[index - 1] if 1 <= index <= len(activities) else None
+
+
 class ScJoinHandler(CommandHandler):
-    """报名活动。"""
+    """用序号预览，确认后只操作预览时的活动。"""
 
     async def handle(self, args: list[str]) -> str:
         if not _auth or not _bot:
             return "❌ 服务未就绪"
-        if not args:
-            return "❌ 请提供序号\n用法: /sc_join <序号>"
-
-        try:
-            index = int(args[0])
-        except ValueError:
-            return "❌ 序号必须是数字"
-
-        activities, _ = _get_displayed()
-        if not activities:
-            return "❌ 没有可操作的最近活动列表，请先使用 /sc_valid 或 /sc_search"
-
-        if index < 1 or index > len(activities):
-            return f"❌ 序号 {index} 超出范围（1-{len(activities)}）"
-
-        act = activities[index - 1]
-        return f"确定要报名「{act.name}」吗？\n\n回复 /sc_confirm_join {index} 确认报名"
+        if len(args) != 1:
+            return self.get_usage()
+        activity = _displayed_activity(args[0])
+        if activity is None:
+            return "❌ 序号无效，请先用 /sc_valid 或 /sc_search 查看活动"
+        token = _issue_confirmation("join", activity)
+        return f"确定要报名「{activity.name}」吗？\n回复 /sc_confirm_join {token}（5 分钟内有效）"
 
     @property
     def is_low_level(self) -> bool:
         return True
 
     def get_usage(self) -> str:
-        return "/sc_join <序号>  - 报名活动"
+        return "/sc_join <序号>  - 预览报名"
 
 
 class ScConfirmJoinHandler(CommandHandler):
-    """确认报名。"""
+    """确认后走与活动卡片相同的报名检查。"""
 
     async def handle(self, args: list[str]) -> str:
         if not _auth or not _bot:
             return "❌ 服务未就绪"
-        if not args:
-            return "❌ 请提供序号"
-
-        try:
-            index = int(args[0])
-        except ValueError:
-            return "❌ 序号必须是数字"
-
-        activities, _ = _get_displayed()
-        if not activities or index < 1 or index > len(activities):
-            return "❌ 序号无效或已过期"
-
-        act = activities[index - 1]
-
-        from .service import update_activities_batch
-        updated = await update_activities_batch(_auth, [act])
-        if not updated:
-            return "❌ 获取活动信息失败"
-
-        sc = updated[0]
-        if sc.applied:
-            return "您已报名该活动"
-
-        try:
-            # 报名与 SignInfo 都依赖 pyustc 的 ContextVar，必须和 apply
-            # 位于同一个已进入的 YouthService 上下文中。
-            ys = await _auth.create_youth_service()
-            try:
-                if sc.need_sign_info:
-                    from pyustc.young.second_class import SignInfo
-                    sign_info = await SignInfo.get_self()
-                    applied = await sc.apply(force=True, auto_cancel=False, sign_info=sign_info)
-                else:
-                    applied = await sc.apply(force=True, auto_cancel=False)
-            finally:
-                await ys.__aexit__(None, None, None)
-
-            if not applied:
-                return "报名失败：活动不可报名或名额已满"
-
-            sc.data["booleanRegistration"] = 1
-            from .db import SecondClassDB
-            latest = _get_latest_db()
-            if latest:
-                db = SecondClassDB(latest)
-                await db.upsert_all_batch([sc])
-                try:
-                    await db.update_overlap_marks()
-                except Exception as e:
-                    logger.error(f"更新重叠标记失败: {e}", exc_info=True)
-
-            # 日历同步：报名成功自动建日程
-            cal_msg = ""
-            if _calendar_enabled():
-                creds = _calendar_feishu_creds()
-                user_id = _calendar_user_id()
-                if creds and user_id:
-                    from .calendar import ensure_calendar_event
-                    store = _ensure_calendar_store()
-                    cal_msg = await ensure_calendar_event(
-                        creds[0], creds[1], user_id, sc, store,
-                        notify_on_reuse=True,
-                    )
-
-            return f"✅ 已成功报名「{sc.name}」{cal_msg}"
-        except Exception as e:
-            logger.error(f"报名失败: {e}")
-            return f"❌ 报名失败: {str(e)[:100]}"
+        if len(args) != 1:
+            return self.get_usage()
+        record = _take_confirmation(args[0], "join")
+        if record is None:
+            return _expired_confirmation()["toast"]["content"]
+        result = await _card_join(record.activity_id, record.activity_name)
+        return result["toast"]["content"]
 
     @property
     def is_low_level(self) -> bool:
         return True
 
     def get_usage(self) -> str:
-        return "/sc_confirm_join <序号>  - 确认报名（上一步确认后使用）"
+        return "/sc_confirm_join <确认码>  - 确认报名（先用 /sc_join）"
 
 
 class ScCancelHandler(CommandHandler):
-    """取消报名。"""
+    """预览或确认取消实际报名，与停止候补分开。"""
 
     async def handle(self, args: list[str]) -> str:
         if not _auth or not _bot:
             return "❌ 服务未就绪"
-        if not args:
-            return "❌ 请提供序号\n用法: /sc_cancel <序号>"
-
-        try:
-            index = int(args[0])
-        except ValueError:
-            return "❌ 序号必须是数字"
-
-        activities, _ = _get_displayed()
-        if not activities or index < 1 or index > len(activities):
-            return "❌ 序号无效或已过期"
-
-        act = activities[index - 1]
-
-        try:
-            sc = SecondClass(act.id, {})
-            ys = await _auth.create_youth_service()
-            try:
-                result = await sc.cancel_apply()
-            finally:
-                await ys.__aexit__(None, None, None)
-            if not result:
-                return "❌ 取消报名失败"
-            from .db import SecondClassDB
-            latest = _get_latest_db()
-            if latest:
-                db = SecondClassDB(latest)
-                await db.set_applied(act.id, False)
-                try:
-                    await db.update_overlap_marks()
-                except Exception as e:
-                    logger.error(f"更新重叠标记失败: {e}", exc_info=True)
-
-            # 日历同步：删除对应日程
-            cal_msg = ""
-            if _calendar_enabled() and getattr(get_settings().secondclass, "calendar_sync_delete_on_cancel", True):
-                creds = _calendar_feishu_creds()
-                if creds:
-                    from .calendar import remove_calendar_event
-                    store = _ensure_calendar_store()
-                    cal_msg = await remove_calendar_event(
-                        creds[0], creds[1], act.id, act.name, store,
-                    )
-
-            return f"✅ 已成功取消报名「{act.name}」{cal_msg}"
-        except Exception as e:
-            return f"❌ 取消报名失败: {str(e)[:100]}"
+        if len(args) == 2 and args[0] == "confirm":
+            record = _take_confirmation(args[1], "cancel")
+            if record is None:
+                return _expired_confirmation()["toast"]["content"]
+            result = await _card_cancel(record.activity_id, record.activity_name)
+            return result["toast"]["content"]
+        if len(args) != 1:
+            return self.get_usage()
+        activity = _displayed_activity(args[0])
+        if activity is None:
+            return "❌ 序号无效，请先查看已报名活动"
+        token = _issue_confirmation("cancel", activity)
+        return f"确定要取消报名「{activity.name}」吗？\n回复 /sc_cancel confirm {token}（5 分钟内有效）"
 
     @property
     def is_low_level(self) -> bool:
         return True
 
     def get_usage(self) -> str:
-        return "/sc_cancel <序号>  - 取消报名"
+        return "/sc_cancel <序号>  - 预览取消报名；按提示确认"
+
+
+class ScQueueHandler(CommandHandler):
+    """查看或撤销跟踪，不修改平台报名。"""
+
+    async def handle(self, args: list[str]) -> str:
+        if not args or args == ["list"]:
+            items = await _ensure_enroll_queue().list_waiting()
+            owner = _account_owner()
+            modes = {AUTO: "自动候补", REMIND: "只提醒"}
+            lines = ["二课空位跟踪（仅列等待中的活动）："]
+            for item in items:
+                if item.owner == owner and item.mode in modes:
+                    label = modes[item.mode]
+                else:
+                    label = "未启用（旧记录或账号已变更）"
+                lines.append(f"- {item.activity_name or item.activity_id} [{label}] ID: {item.activity_id}")
+            if len(lines) == 1:
+                return "没有等待中的空位跟踪。"
+            return "\n".join(lines + ["停止跟踪：/sc_queue remove <活动ID>（不取消已报名）"])
+        if len(args) == 2 and args[0] == "remove":
+            activity_id = args[1]
+            async with _per_activity_lock(_join_locks, activity_id) as acquired:
+                if not acquired:
+                    return "活动正在处理；停止请求未执行，请稍后重试并核对报名状态。"
+                queue = _ensure_enroll_queue()
+                item = await queue.get(activity_id)
+                if item is None or item.state != WAITING:
+                    return "没有这条等待中的跟踪；如刚完成报名，请核对官方记录。"
+                await queue.remove(activity_id)
+                _invalidate_tracking_choices(activity_id, include_schedule=True)
+            return "已停止空位跟踪；不影响已有报名。"
+        return self.get_usage()
+
+    def get_usage(self) -> str:
+        return "/sc_queue [list|remove <活动ID>]  - 查看或停止空位跟踪"
 
 
 class ScIgnoreHandler(CommandHandler):
@@ -2437,7 +2482,7 @@ def register(ctx: AppContext) -> None:
     _init_from_ctx(ctx)
 
     # 注册卡片交互处理器
-    for action in ["sc_want", "sc_maybe", "sc_skip", "sc_want_queue", "sc_want_decline",
+    for action in ["sc_want", "sc_maybe", "sc_skip", "sc_want_queue", "sc_want_remind", "sc_want_decline",
                     "sc_confirm_schedule", "sc_ignore", "sc_interested", "sc_join",
                     "sc_cancel", "sc_children", "sc_check_start", "sc_check_stop"]:
         ctx.register_card_handler(action, get_card_action_handler())
@@ -2456,6 +2501,7 @@ def register(ctx: AppContext) -> None:
     registry.register("sc_join", ScJoinHandler(), module_name="第二课堂")
     registry.register("sc_confirm_join", ScConfirmJoinHandler(), module_name="第二课堂")
     registry.register("sc_cancel", ScCancelHandler(), module_name="第二课堂")
+    registry.register("sc_queue", ScQueueHandler(), module_name="第二课堂")
     registry.register("sc_ignore", ScIgnoreHandler(), module_name="第二课堂")
     registry.register("sc_interested", ScInterestedHandler(), module_name="第二课堂")
     registry.register("sc_preference", ScPreferenceHandler(), module_name="第二课堂")
@@ -2491,7 +2537,7 @@ def register(ctx: AppContext) -> None:
     if cfg.secondclass.vacancy_monitor_enabled and _auth:
         health.spawn("引导·空位监测", _auto_start_vacancy_monitor())
 
-    # 补位轮询：只看用户亲手标的「想去」，5 分钟一轮
+    # 空位跟踪：只轮询明确选择了仅提醒或自动候补的活动。
     if _auth:
         health.spawn("二课补位轮询", _ensure_watcher().run_forever())
 

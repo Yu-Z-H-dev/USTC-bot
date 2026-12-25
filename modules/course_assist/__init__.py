@@ -5,11 +5,10 @@
   /course_report start          → 每 6h 报告已选课程人数/容量
   /course_report stop           → 停止
   /course_report status         → 查看状态
-  /course_report once [学号 密码] → 立即生成一次报告（可选指定账号账密登录）
+  /course_report once → 立即生成一次报告
 
-  /course_list [学号]             → 查看选课结束后的最终课表（本周）
-  /course_list all [学号]         → 本学期全部课表
-  学号可选；开发版可指定其他账号，如 /course_list all PB00000027
+  /course_list                   → 查看选课结束后的最终课表（本周）
+  /course_list all               → 本学期全部课表
 
   /course_vacancy add CODE,...  → 添加空位监控课程
   /course_vacancy remove CODE   → 移除
@@ -508,20 +507,20 @@ class CourseReportHandler(CommandHandler):
                 "  /course_report start         - 启动（每6小时）\n"
                 "  /course_report stop          - 停止\n"
                 "  /course_report status        - 查看状态\n"
-                "  /course_report once [学号] - 立即生成一次报告（密码从配置读取）"
+                "  /course_report once - 立即生成一次报告"
             )
 
         sub = args[0].lower()
 
         if sub == "once":
-            # 立即执行一次报告：无参走默认会话；带学号走账密登录（路线②）
+            # 立即执行一次报告（使用当前配置账号）
             from src.accounts import split_account_arg
 
             account, rest, err = split_account_arg(args[1:])
             if err:
                 return err
             if rest:
-                return "用法: /course_report once [学号]\n（密码从 config.yaml 读取，无需输入）"
+                return "用法: /course_report once"
             if account is not None:
                 asyncio.create_task(_do_report(account.username, account.password))
             else:
@@ -543,8 +542,7 @@ class CourseReportHandler(CommandHandler):
             "/course_report start          - 每6h报告已选课程人数/容量\n"
             "/course_report stop           - 停止\n"
             "/course_report status         - 查看状态\n"
-            "/course_report once           - 立即生成一次报告（默认账号）\n"
-            "/course_report once 学号  - 立即生成一次报告（指定账号，密码从配置读取）"
+            "/course_report once           - 立即生成一次报告"
         )
 
     def get_usage_simple(self) -> str:

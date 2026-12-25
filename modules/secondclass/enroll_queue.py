@@ -1,11 +1,11 @@
-"""补位队列 —— 「想去但满员」活动的持久化等待名单。
+"""满员活动的持久化跟踪名单：仅提醒或明确授权的自动候补。
 
 规格见 docs/secondclass_behavior_spec.md §7。
 
 要点：
   - **必须落库**：旧的空位监测把状态放在内存（`_last_apply`），进程一重启就忘干净，
     而用户要的是"跨天一直盯到报名截止"。
-  - 只在「满 → 未满」的状态变化那一刻尝试一次报名，不做无脑轮询重试。
+  - 旧记录没有明确授权，保留查看和删除，但不执行。
   - 终点是活动的 `apply_time.end`：过了就置为 expired，不再占用轮询。
   - 同一原因（同一个冲突对象 / 同一类失败）只提醒一次，避免 5 分钟刷一次屏。
 """
@@ -29,6 +29,8 @@ EXPIRED = "expired"        # 报名已截止
 DEAD = "dead"              # 其他原因终止（如活动被删除）
 
 STATES = (WAITING, CONFIRMED, EXPIRED, DEAD)
+AUTO = "auto"
+REMIND = "remind"
 
 
 @asynccontextmanager
@@ -51,6 +53,13 @@ class QueueItem:
     tries: int = 0
     notified_at: Optional[int] = None
     notice_key: Optional[str] = None      # 去重键：同一原因只提醒一次
+    mode: str = "legacy"
+    owner: str = ""
+    activity_name: str = ""
+
+
+_ITEM_COLUMNS = ("activity_id, state, reason, conflict_id, added_at, last_try_at,"
+                 " tries, notified_at, notice_key, mode, owner, activity_name")
 
 
 class EnrollQueueStore:
@@ -65,6 +74,7 @@ class EnrollQueueStore:
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         async with _connect(self.db_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS enroll_queue (
                     activity_id TEXT PRIMARY KEY,
@@ -75,9 +85,17 @@ class EnrollQueueStore:
                     last_try_at INTEGER,
                     tries       INTEGER NOT NULL DEFAULT 0,
                     notified_at INTEGER,
-                    notice_key  TEXT
+                    notice_key  TEXT,
+                    mode        TEXT NOT NULL DEFAULT 'legacy',
+                    owner       TEXT NOT NULL DEFAULT '',
+                    activity_name TEXT NOT NULL DEFAULT ''
                 )
             """)
+            async with db.execute("PRAGMA table_info(enroll_queue)") as cursor:
+                columns = {row[1] for row in await cursor.fetchall()}
+            for name, default in (("mode", "legacy"), ("owner", ""), ("activity_name", "")):
+                if name not in columns:
+                    await db.execute(f"ALTER TABLE enroll_queue ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_queue_state ON enroll_queue(state)"
             )
@@ -92,19 +110,29 @@ class EnrollQueueStore:
         reason: str = "full",
         conflict_id: Optional[str] = None,
         now: Optional[int] = None,
+        *,
+        mode: str,
+        owner: str = "",
+        activity_name: str = "",
     ) -> None:
-        """加入（或重复加入）等待名单。已存在的记录保持原 added_at。"""
+        """保存一次明确选择；状态或授权变化时重置旧轮询状态。"""
+        if mode not in (AUTO, REMIND):
+            raise ValueError("invalid tracking mode")
         await self.initialize()
         ts = int(now if now is not None else time.time())
         async with _connect(self.db_path) as db:
             await db.execute(
                 "INSERT INTO enroll_queue"
-                "(activity_id, state, reason, conflict_id, added_at)"
-                " VALUES (?, ?, ?, ?, ?)"
+                "(activity_id, state, reason, conflict_id, added_at, mode, owner, activity_name)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(activity_id) DO UPDATE SET"
                 "   state=excluded.state, reason=excluded.reason,"
-                "   conflict_id=excluded.conflict_id",
-                (activity_id, WAITING, reason, conflict_id, ts),
+                "   conflict_id=excluded.conflict_id, activity_name=excluded.activity_name,"
+                "   added_at=CASE WHEN enroll_queue.mode=excluded.mode AND enroll_queue.owner=excluded.owner"
+                "      AND enroll_queue.state=excluded.state THEN enroll_queue.added_at ELSE excluded.added_at END,"
+                "   mode=excluded.mode, owner=excluded.owner,"
+                "   notice_key=NULL, notified_at=NULL, tries=0, last_try_at=NULL",
+                (activity_id, WAITING, reason, conflict_id, ts, mode, owner, activity_name),
             )
             await db.commit()
 
@@ -168,8 +196,7 @@ class EnrollQueueStore:
         await self.initialize()
         async with _connect(self.db_path) as db:
             async with db.execute(
-                "SELECT activity_id, state, reason, conflict_id, added_at,"
-                " last_try_at, tries, notified_at, notice_key"
+                f"SELECT {_ITEM_COLUMNS}"
                 " FROM enroll_queue WHERE activity_id=?",
                 (activity_id,),
             ) as cur:
@@ -180,9 +207,7 @@ class EnrollQueueStore:
         await self.initialize()
         async with _connect(self.db_path) as db:
             async with db.execute(
-                "SELECT activity_id, state, reason, conflict_id, added_at,"
-                " last_try_at, tries, notified_at, notice_key"
-                " FROM enroll_queue WHERE state=? ORDER BY added_at",
+                f"SELECT {_ITEM_COLUMNS} FROM enroll_queue WHERE state=? ORDER BY added_at, activity_id",
                 (WAITING,),
             ) as cur:
                 return [self._row(r) for r in await cur.fetchall()]
@@ -211,4 +236,7 @@ class EnrollQueueStore:
             tries=row[6] or 0,
             notified_at=row[7],
             notice_key=row[8],
+            mode=row[9],
+            owner=row[10],
+            activity_name=row[11],
         )

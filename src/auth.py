@@ -181,7 +181,7 @@ class AuthService:
         if not _TGC_FILE.exists():
             return False
         if not self._tgc_is_owned_by_current_user():
-            logger.warning("CAS TGC 缓存属于其他账号，跳过并改走账密登录")
+            logger.warning("CAS TGC 缓存与当前账号不匹配，跳过并改走账密登录")
             return False
         try:
             cas = CASClient.load_token(str(_TGC_FILE), fallback_to_pwd=False)
@@ -422,7 +422,7 @@ class AuthService:
                     if token and (not owner or owner == self._username):
                         return token
                     if token:
-                        logger.warning("young token 属于其他账号，改为重新换取")
+                        logger.warning("young token 与当前账号不匹配，改为重新换取")
         except Exception:
             pass
         return ""
