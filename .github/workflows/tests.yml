@@ -16,4 +16,15 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --locked
-      - run: ./run_tests.sh -q
+      - name: Offline tests
+        run: |
+          set +e
+          ./run_tests.sh -q --tb=short 2>&1 | tee pytest-output.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            summary="$(grep -E '^(FAILED|ERROR)' pytest-output.log | head -10 | tr '\n' ' ')"
+            tail_text="$(tail -25 pytest-output.log | tr '\n' ' ' | cut -c1-3500)"
+            echo "::error title=Pytest summary::${summary:-unknown failure}"
+            echo "::error title=Pytest output::${tail_text}"
+            exit "$status"
+          fi
