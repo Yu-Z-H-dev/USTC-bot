@@ -18,7 +18,7 @@ refresher = importlib.import_module("modules.venue_booking.token_refresher")
 def _reset():
     cw._reset_refresh_failure_state()
     cw._LAST_FAILURE_NOTIFY_MONOTONIC = None
-    cw._LAST_SUCCESS_MONOTONIC = 0.0
+    cw._LAST_SUCCESS_MONOTONIC = float("-inf")
     cw.set_failure_notifier(None)
 
 

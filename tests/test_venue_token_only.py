@@ -7,7 +7,7 @@ venue_client = importlib.import_module("modules.venue_booking.client_wrapper")
 
 def _reset_shared_state():
     """重置跨实例共享的刷新合并状态（每个用例跑前复位）。"""
-    venue_client._LAST_SUCCESS_MONOTONIC = 0.0
+    venue_client._LAST_SUCCESS_MONOTONIC = float("-inf")
     venue_client._REFRESH_INFLIGHT = None
 
 
@@ -238,7 +238,7 @@ class VenueAutoRefreshDebounceTest(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
 
         wrapper = _make_wrapper()
-        venue_client._LAST_SUCCESS_MONOTONIC = 0.0
+        venue_client._LAST_SUCCESS_MONOTONIC = float("-inf")
         client = object()
 
         with (

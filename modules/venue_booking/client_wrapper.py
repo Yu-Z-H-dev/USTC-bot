@@ -70,7 +70,7 @@ _executor = _DaemonThreadPoolExecutor(max_workers=2)
 # ── 全局刷新合并（bot 冷启动时三个后台循环同时 401，只真刷一次） ──
 _REFRESH_LOCK = asyncio.Lock()
 _REFRESH_INFLIGHT: "asyncio.Future | None" = None
-_LAST_SUCCESS_MONOTONIC = 0.0
+_LAST_SUCCESS_MONOTONIC = float("-inf")
 REFRESH_MIN_INTERVAL = 120.0  # 秒：两次自动重获的最小间隔
 
 # ── 连续失败熔断 ──
